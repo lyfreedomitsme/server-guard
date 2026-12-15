@@ -4,23 +4,47 @@
 
 ## Быстрый запуск
 
+Каждая команда вынесена в отдельный блок — нажмите кнопку копирования справа от нужной команды.
+
+### Обычный запуск / меню управления защитой
+
 ```bash
-# Отчёт, план, интерактивное подтверждение [y/N]. Enter = нет.
 curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-guard/main/server_guard.sh | bash
-# Только анализ и план, без изменений:
+```
+
+Отчёт, план, интерактивное подтверждение [y/N]. Enter = нет. При повторном запуске от root с существующими профилями доступно меню снятия защиты.
+
+### Только диагностика (без изменений)
+
+```bash
 curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-guard/main/server_guard.sh | bash -s -- --dry-run
 ```
 
-Для контролируемого применения от root скачайте и проверьте скрипт из доверенного коммита, а не запускайте непроверенную сетевую выдачу. В репозитории есть SHA256SUMS; контрольная сумма проверяет совпадение файла, а не подпись автора.
+### WordPress — диагностика (замените example.com на свой домен)
 
 ```bash
-bash server_guard.sh --domain example.com
-bash server_guard.sh --dry-run --domain example.com
-bash server_guard.sh --domain example.com --policy rate --rate 5
-bash server_guard.sh --domain example.com --policy block
-bash server_guard.sh --domain example.com --verify-search --cloudflare-check
-bash server_guard.sh --rollback example.com
+curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-guard/main/server_guard.sh | bash -s -- --dry-run --wordpress --domain example.com
 ```
+
+### Список установленных профилей
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-guard/main/server_guard.sh | bash -s -- --list
+```
+
+### Снять защиту с домена (явный откат, без дополнительного вопроса)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-guard/main/server_guard.sh | bash -s -- --rollback example.com
+```
+
+### Мониторинг без автоматического применения правил
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-guard/main/server_guard.sh | bash -s -- --monitor --interval 60
+```
+
+Для контролируемого применения от root скачайте и проверьте скрипт из доверенного коммита, а не запускайте непроверенную сетевую выдачу. В репозитории есть SHA256SUMS; контрольная сумма проверяет совпадение файла, а не подпись автора.
 
 Linux, Bash 4.2+, Python 2.7 или 3, GNU timeout, curl. Для автоматического применения — systemd и Nginx с -T либо Apache 2.4 с mod_rewrite. Пакеты не устанавливаются автоматически.
 
