@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+import os, pathlib, tempfile, time, subprocess, socket, unittest
+from unittest.mock import patch
+BASE=pathlib.Path(__file__).resolve().parent
+scope={'__name__':'fixture'}
+source=(BASE/'server_guard.sh').read_text().split("<<'PY'\n",1)[1].rsplit('\nPY\n',1)[0]
+exec(compile(source,'server_guard.sh:embedded','exec'),scope)
+UA='Mozilla/5.0 (Windows NT 6.1; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/89.0.4382.0 Safari/537.36'
+NOW=1797340800
+STAMP=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime(NOW))
+def line(ip, ua=UA,path='/viewforum.php?token=hidden',status='200',stamp=STAMP):
+    return '%s - - [%s] "GET %s HTTP/1.1" %s 100 "-" "%s"'%(ip,stamp,path,status,ua)
+class Tests(unittest.TestCase):
+    def test_detect(self):
+        rows=[line('192.0.2.%d'%i) for i in range(1,151)]+[line('198.51.100.1','Googlebot')]
+        a=scope['analyze'](rows,NOW); self.assertEqual(a['total'],151); self.assertEqual(len(a['selected']),1); self.assertEqual(a['selected'][0]['ips'],150); self.assertEqual(a['selected'][0]['route'],'/viewforum.php'); self.assertNotIn('hidden',str(a))
+    def test_no_false_simple(self):
+        for rows in ([line('192.0.2.1')]*200,[line('192.0.2.%d'%i,path='/image.jpg') for i in range(1,151)],[line('192.0.2.%d'%i,status='403') for i in range(1,151)],[line('192.0.2.%d'%i,stamp='01/Jan/2020:00:00:00 +0000') for i in range(1,151)],[line('192.0.2.%d'%i,'Googlebot') for i in range(1,151)]): self.assertFalse(scope['analyze'](rows,NOW)['selected'])
+    def test_named_crawler(self):
+        rows=[line('192.0.2.1','DotBot/1.2') for _ in range(150)]
+        self.assertEqual(scope['analyze'](rows,NOW)['crawlers'][0]['name'],'DotBot')
+        rows=[line('192.0.2.1','Googlebot DotBot/1.2') for _ in range(150)]
+        self.assertFalse(scope['analyze'](rows,NOW)['crawlers'])
+    def test_six_profiles(self):
+        rows=[]
+        for j in range(6):
+            ua=UA.replace('4382.0','438%d.0'%j)
+            rows.extend(line('192.0.%d.%d'%(j,i),ua) for i in range(1,151))
+        rows.extend(line('198.51.100.1','Mozilla/5.0',path='/image.jpg') for _ in range(45))
+        a=scope['analyze'](rows,NOW)
+        self.assertEqual(len(a['selected']),6)
+        self.assertEqual(sum(g['requests'] for g in a['selected']),900)
+    def test_transaction_rollback(self):
+        with tempfile.TemporaryDirectory() as td:
+            p=pathlib.Path(td); target=str(p/'site_guard.conf'); global_path=str(p/'global_guard.conf'); manifest=str(p/'example.test.json')
+            files=[(global_path,b'global'),(target,b'vhost')]
+            def fake_dump():
+                return ''.join('# configuration file '+f+':\nbody\n' for f,_ in files if os.path.exists(f))
+            with patch.dict(scope,{'STATE':td,'trusted_dir':lambda p:None,'nginx_dump':fake_dump,'target_includes':lambda d,n:[(target,('127.0.0.1',80))],'config_files':lambda *a:files,'required':lambda *a:'','cpu':lambda:None,'http_probe':lambda *a:'200 0.1','time':type('T',(),{'sleep':staticmethod(lambda s:None)})}):
+                with self.assertRaises(scope['GuardError']): scope['apply']('example.test',[{'ua':UA,'route':'/viewforum.php'}],[])
+                self.assertFalse(any(os.path.exists(f) for f,_ in files)); self.assertFalse(os.path.exists(manifest))
+            def probe(d,l,ua,r): return '403 0.01' if ua==UA else '200 0.1'
+            with patch.dict(scope,{'STATE':td,'trusted_dir':lambda p:None,'nginx_dump':fake_dump,'target_includes':lambda d,n:[(target,('127.0.0.1',80))],'config_files':lambda *a:files,'required':lambda *a:'','cpu':lambda:None,'http_probe':probe,'time':type('T',(),{'sleep':staticmethod(lambda s:None)})}):
+                scope['apply']('example.test',[{'ua':UA,'route':'/viewforum.php'}],[])
+                self.assertTrue(all(os.path.exists(f) for f,_ in files)); self.assertTrue(os.path.exists(manifest))
+                scope['rollback']('example.test')
+                self.assertFalse(any(os.path.exists(f) for f,_ in files)); self.assertFalse(os.path.exists(manifest))
+    def test_timezone(self):
+        self.assertEqual(scope['timestamp']('15/Dec/2026:16:00:00 +0300'),scope['timestamp']('15/Dec/2026:13:00:00 +0000'))
+    def test_vhost(self):
+        dump='# configuration file /home/admin/conf/web/stroimtelo.info.nginx.conf:\nserver {\n listen 92.63.227.113:80;\n server_name stroimtelo.info www.stroimtelo.info;\n include /home/admin/conf/web/nginx.stroimtelo.info.conf*;\n}\n'
+        self.assertEqual(scope['target_includes'](dump,'stroimtelo.info'),[('/home/admin/conf/web/nginx.stroimtelo.info.conf_server_guard',('92.63.227.113',80))])
+        with self.assertRaises(scope['GuardError']): scope['target_includes'](dump.replace('www.stroimtelo.info','other.example'),'stroimtelo.info')
+    def test_nginx(self):
+        if not pathlib.Path('/usr/sbin/nginx').exists(): self.skipTest('nginx missing')
+        with tempfile.TemporaryDirectory() as td:
+            p=pathlib.Path(td); (p/'www').mkdir(); (p/'www'/'viewforum.php').write_text('ok'); (p/'www'/'image.jpg').write_text('static')
+            sock=socket.socket(); sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]; sock.close()
+            files=scope['config_files']('example.test',[{'ua':UA}],[(str(p/'snippet.conf'),('127.0.0.1',port))],['DotBot'])
+            (p/'map.conf').write_bytes(files[0][1]); (p/'snippet.conf').write_bytes(files[1][1])
+            (p/'nginx.conf').write_text('pid '+td+'/nginx.pid; error_log '+td+'/error.log; events {} http { access_log off; include '+td+'/map.conf; server { listen 127.0.0.1:'+str(port)+'; server_name example.test; include '+td+'/snippet.conf; location / { root '+td+'/www; } } }')
+            args=['/usr/sbin/nginx','-p',td+'/', '-c',str(p/'nginx.conf')]
+            subprocess.check_call(args+['-t']); proc=subprocess.Popen(args+['-g','daemon off; master_process off;'])
+            try:
+                time.sleep(.2)
+                def request(ua,route): return subprocess.check_output(['curl','-q','--noproxy','*','-s','-o','/dev/null','-w','%{http_code}','-A',ua,'http://127.0.0.1:%d%s'%(port,route)]).decode()
+                self.assertEqual(request(UA,'/viewforum.php'),'403'); self.assertEqual(request(UA,'/image.jpg'),'200'); self.assertEqual(request('Mozilla/5.0','/viewforum.php'),'200'); self.assertEqual(request('Googlebot','/viewforum.php'),'200'); self.assertEqual(request('YandexBot','/viewforum.php'),'200'); self.assertEqual(request('DotBot/1.2','/viewforum.php'),'403')
+            finally: proc.terminate(); proc.wait(timeout=5)
+if __name__=='__main__': unittest.main(verbosity=2)
