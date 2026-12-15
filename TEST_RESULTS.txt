@@ -1,19 +1,34 @@
+test_confirmation_defaults_no (__main__.Tests.test_confirmation_defaults_no) ... Apply the proposed changes? [y/N]: Apply the proposed changes? [y/N]: Apply the proposed changes? [y/N]: Apply the proposed changes? [y/N]: Apply the proposed changes? [y/N]: Apply the proposed changes? [y/N]: Apply the proposed changes? [y/N]: No interactive confirmation available. No changes.
+ok
+test_coverage (__main__.Tests.test_coverage) ... ok
 test_detect (__main__.Tests.test_detect) ... ok
 test_named_crawler (__main__.Tests.test_named_crawler) ... ok
-test_nginx (__main__.Tests.test_nginx) ... nginx: the configuration file /tmp/tmpzp3uf00m/nginx.conf syntax is ok
-nginx: configuration file /tmp/tmpzp3uf00m/nginx.conf test is successful
+test_nginx (__main__.Tests.test_nginx) ... nginx: the configuration file /tmp/tmppxg2cb1y/nginx.conf syntax is ok
+nginx: configuration file /tmp/tmppxg2cb1y/nginx.conf test is successful
 ok
 test_no_false_simple (__main__.Tests.test_no_false_simple) ... ok
+test_no_write_when_preview_stale (__main__.Tests.test_no_write_when_preview_stale) ... ok
+test_no_write_without_approval (__main__.Tests.test_no_write_without_approval) ... ok
 test_six_profiles (__main__.Tests.test_six_profiles) ... ok
 test_timezone (__main__.Tests.test_timezone) ... ok
 test_transaction_rollback (__main__.Tests.test_transaction_rollback) ... Changes rolled back.
 ok
 test_vhost (__main__.Tests.test_vhost) ... ok
+test_yes_requires_apply (__main__.Tests.test_yes_requires_apply) ... usage: guard [-h] [--version] [--domain DOMAIN] [--apply | --dry-run |
+             --rollback DOMAIN] [--yes] [--block-crawlers]
+guard: error: --yes requires --apply
+ok
 
 ----------------------------------------------------------------------
-Ran 8 tests in 0.322s
+Ran 13 tests in 0.329s
 
 OK
+SERVER GUARD 0.2.0 mode=interactive
+DECLINED; no configuration changed.
+SERVER GUARD 0.2.0 mode=interactive
+DECLINED; no configuration changed.
+SERVER GUARD 0.2.0 mode=dry-run
+PLAN ONLY; no changes.
 BEFORE ('127.0.0.1', 80) 200 0.1
 BLOCK TEST ('127.0.0.1', 80) 200 0.1
 BEFORE ('127.0.0.1', 80) 200 0.1
