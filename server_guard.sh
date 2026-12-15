@@ -7,6 +7,7 @@ elif command -v python2.7 >/dev/null 2>&1; then PY=python2.7
 elif command -v python >/dev/null 2>&1 && python -c 'import sys; sys.exit(0 if sys.version_info[:2] >= (2,7) else 1)' ; then PY=python
 else echo 'Server Guard needs Python 2.7 or 3 (no automatic package installs).' >&2; exit 1; fi
 exec "$PY" - "$@" <<'PY'
+# -*- coding: utf-8 -*-
 from __future__ import print_function
 import argparse, calendar, collections, datetime, errno, fcntl, glob, hashlib
 import json, os, re, stat, subprocess, sys, tempfile, time, socket, fnmatch
