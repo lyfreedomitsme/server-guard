@@ -168,8 +168,12 @@ IncludeOptional /etc/apache2/guard/example.test/*.conf
             p=pathlib.Path(td); p.chmod(0o755); (p/'www').mkdir(); (p/'www'/'viewforum.php').write_text('ok'); (p/'www'/'image.jpg').write_text('static')
             (p/'snippet.conf').write_bytes(files[0][1])
             sock=socket.socket(); sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]; sock.close()
-            conf='ServerRoot "'+td+'"\nServerName example.test\nListen 127.0.0.1:'+str(port)+'\nPidFile "'+td+'/httpd.pid"\nErrorLog "'+td+'/error.log"\nUser '+user+'\nGroup '+user+'\n'
-            for m in ['mpm_event','authz_core','rewrite']: conf+='LoadModule '+m+'_module '+str(mods/('mod_'+m+'.so'))+'\n'
+            conf='ServerRoot "'+td+'"\nServerName example.test\nListen 127.0.0.1:'+str(port)+'\nPidFile "'+td+'/httpd.pid"\nErrorLog "'+td+'/error.log"\n'
+            compiled=subprocess.check_output([bin,'-l']).decode()
+            modules=['mpm_event','authz_core','rewrite']
+            if 'mod_unixd.c' not in compiled: modules.insert(0,'unixd')
+            for m in modules: conf+='LoadModule '+m+'_module '+str(mods/('mod_'+m+'.so'))+'\n'
+            conf+='User '+user+'\nGroup '+user+'\n'
             conf+='DocumentRoot "'+td+'/www"\n<Directory "'+td+'/www">\nRequire all granted\n</Directory>\n<VirtualHost 127.0.0.1:'+str(port)+'>\nServerName example.test\nInclude "'+td+'/snippet.conf"\n</VirtualHost>\n'
             (p/'apache.conf').write_text(conf)
             args=[bin,'-f',str(p/'apache.conf')]
