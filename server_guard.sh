@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Server Guard 0.10.0 — Linux / Bash 4.2+ / Python 2.7 or 3
+# Server Guard 0.10.1 — Linux / Bash 4.2+ / Python 2.7 or 3
 set -o pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C PYTHONIOENCODING=utf-8
 if command -v python3 >/dev/null 2>&1; then PY=python3
@@ -11,7 +11,7 @@ exec "$PY" - "$@" <<'PY'
 from __future__ import print_function
 import argparse, calendar, collections, datetime, errno, fcntl, glob, hashlib
 import json, os, re, stat, subprocess, sys, tempfile, time, socket, fnmatch
-VERSION = '0.10.0'
+VERSION = '0.10.1'
 BACKEND = 'nginx'
 POLICY = 'block'
 RATE = 5
@@ -26,6 +26,8 @@ WORDPRESS = False
 AUTO_SCAN = False
 VERBOSE = True
 LOOKBACK = 3600
+FINAL_REPORT = False
+RUN_RESULT = 'Изменения не внесены.'
 OBSERVE = False
 HISTORY = None
 HISTORY_MAX_BYTES = 128*1024*1024
@@ -239,11 +241,40 @@ def discover_logs(domain, now):
     return sorted(found, reverse=True)[:MAX_FILES]
 
 def earlier_sample(lines,now):
+    # Five-minute overlapping windows, advanced by one minute. Aggregate
+    # errors are counted once; the strongest window per UA is retained.
+    # No result from this function is ever used for a live protection plan.
     global HISTORY
-    old=HISTORY
+    old=HISTORY; start=now-LOOKBACK; end=now-WINDOW-1
     try:
-        HISTORY=(now-LOOKBACK,now-WINDOW-1)
-        return analyze(lines,now)
+        HISTORY=(start,end)
+        result=analyze(lines,now)
+        buckets=collections.defaultdict(list); cache={}
+        for line in lines:
+            m=LOG.match(line)
+            if not m: continue
+            stamp=m.group(2)
+            if stamp not in cache: cache[stamp]=timestamp(stamp)
+            ts=cache[stamp]
+            if ts is not None and start<=ts<=end: buckets[ts//60].append(line)
+        best={}; bots={}
+        for minute in range(start//60,end//60+1):
+            lo=max(start,minute*60); hi=min(end,minute*60+299)
+            sample=[]
+            for key in range(minute,minute+5): sample.extend(buckets.get(key,[]))
+            if len(sample)<120: continue
+            HISTORY=(lo,hi)
+            window=analyze(sample,now)
+            for field,found,key in (('selected',best,'ua'),('crawlers',bots,'name')):
+                for g in window[field]:
+                    score=(g.get('errors',0),g['requests'],g['peak'])
+                    name=g[key]
+                    if name not in found or score>found[name][0]:
+                        item=dict(g,window_start=lo,window_end=hi)
+                        found[name]=(score,item)
+        result['selected']=[x[1] for x in sorted(best.values(),key=lambda x:x[0],reverse=True)[:12]]
+        result['crawlers']=[x[1] for x in sorted(bots.values(),key=lambda x:x[0],reverse=True)]
+        return result
     finally: HISTORY=old
 
 def inspect(domain):
@@ -263,7 +294,9 @@ def inspect(domain):
         if AUTO_SCAN and not HISTORY:
             print('\n=== %s | %s ==='%(d,'WordPress markers detected' if result['wp_hint'] else 'generic public routes (CMS not confirmed)'))
             print('Запросы за 5 мин: %d | потенциально динамические: %d | ошибки 5xx: %d | 404: %d'%(result['total'],result['dynamic'],errors,result['codes'].get('404',0)))
-            if len(lines)>=MAX_LINES or os.stat(p).st_size>MAX_BYTES: print('Ограничение выборки: анализируется хвост лога, возможны неполные данные.')
+            try: limited=len(lines)>=MAX_LINES or os.stat(p).st_size>MAX_BYTES
+            except OSError: limited=True
+            if limited: print('Ограничение выборки: анализируется хвост лога, возможны неполные данные.')
             if not result['total']: print('Нет распознанных запросов в текущем окне; проверьте формат/время лога.')
             if result['selected'] or result['crawlers']:
                 print('Найдены подозрительные группы запросов; доступна проверка плана защиты.')
@@ -271,7 +304,7 @@ def inspect(domain):
                     print('  Профиль: %d запросов, %d IP из лога, %d динамических, %d ошибок 5xx, пик %d/мин'%(g['requests'],g['ips'],g['dynamic'],g['errors'],g['peak']))
                 for g in result['crawlers']: print('  Краулер: %s, %d запросов, пик %d/мин'%(g['name'],g['requests'],g['peak']))
             elif signals: print('Есть признаки аномалии; безопасный автоматический профиль не найден.')
-            else: print('Признаков флуда по текущим порогам не обнаружено.')
+            elif result['total']: print('Признаков флуда по текущим порогам не обнаружено.')
             signal_labels={'5XX_ERRORS':'Ошибки серверной обработки','404_SCAN_OR_BROKEN_LINKS':'Много 404: возможен сканер или битые ссылки','HIGH_REQUEST_RATE':'Высокая частота запросов','CONCENTRATED_LOG_IP':'Концентрация запросов на одном IP (возможен прокси)','HOT_ENDPOINT':'Частые запросы к одному адресу','METHOD_BURST':'Всплеск запросов по HTTP-методу','SENSITIVE_ENDPOINT_TRAFFIC':'Нагрузка на служебный/API маршрут','EMPTY_USER_AGENT':'Запросы без User-Agent','CONCENTRATED_OTHER_UA':'Концентрация запросов другого клиента/API','HIGH_UA_VARIETY':'Высокое разнообразие User-Agent'}
             for signal in signals:
                 kind,detail=signal.split(': ',1)
@@ -282,7 +315,9 @@ def inspect(domain):
                 if old['selected'] or old['crawlers'] or old_errors>=10:
                     older_hits+=1
                     print('  Ранее (до 60 мин, ограниченная выборка): %d ошибок 5xx, %d подозрительных групп. Старые данные не применяются как текущая защита.'%(old_errors,len(old['selected'])+len(old['crawlers'])))
-                    for g in old['selected'][:3]: print('  Ранее: %d запросов, %d IP из лога, %d ошибок 5xx, пик %d/мин'%(g['requests'],g['ips'],g['errors'],g['peak']))
+                    for g in old['selected'][:3]:
+                        print('  Всплеск %s-%s UTC: %d запросов, %d IP из лога, %d ошибок 5xx, пик %d/мин'%(time.strftime('%H:%M:%S',time.gmtime(g['window_start'])),time.strftime('%H:%M:%S',time.gmtime(g['window_end'])),g['requests'],g['ips'],g['errors'],g['peak']))
+                    for g in old['crawlers'][:3]: print('  Ранее: краулер %s, %d запросов, пик %d/мин'%(g['name'],g['requests'],g['peak']))
         if VERBOSE or HISTORY or not AUTO_SCAN:
             print('LOG %s requests=%d dynamic=%d already_rejected=%d suspicious=%d' % (p,result['total'],result['dynamic'],result['rejected'],score))
             for g in result['selected']:
@@ -567,6 +602,7 @@ def backend_reload(backend):
     required(['systemctl','reload',svc])
 
 def rollback(domain):
+    global RUN_RESULT
     path=manifest(domain)
     if not os.path.isfile(path): fail('No managed state for '+domain)
     st=os.lstat(path)
@@ -583,6 +619,7 @@ def rollback(domain):
             st=os.lstat(p)
             if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or read_bytes(p)!=body: fail('Changed file: '+p)
     existing=[(p,body) for p,body in files if os.path.exists(p)]
+    RUN_RESULT='Откат начат; при ошибке проверьте журнал и конфигурацию.'
     try:
         rollback_files(files); backend_reload(backend)
     except (Exception, KeyboardInterrupt):
@@ -591,7 +628,7 @@ def rollback(domain):
         try: backend_reload(backend)
         except (GuardError,OSError): print('WARNING: reload after restore failed; inspect manually.',file=sys.stderr)
         print('Rollback failed; original managed files restored where possible.',file=sys.stderr); raise
-    os.unlink(path); print('ROLLED BACK',domain)
+    os.unlink(path); RUN_RESULT='Защита снята, проверка и reload выполнены: '+domain; print('ROLLED BACK',domain)
 
 def managed_profiles(domain=''):
     if not os.path.lexists(STATE): return []
@@ -609,6 +646,38 @@ def managed_profiles(domain=''):
         except (GuardError,OSError,IOError,ValueError,TypeError) as e:
             print('WARNING: cannot list managed profile',name,':',e,file=sys.stderr)
     return result
+
+def protection_status(domain=''):
+    # Read-only inventory, no state directory creation. Manifest and matching
+    # files on disk do not prove that the running workers loaded those files.
+    print('\n=== СОСТОЯНИЕ ЗАЩИТЫ SERVER GUARD ===')
+    print('Результат запуска:',RUN_RESULT)
+    try:
+        if not os.path.lexists(STATE):
+            print('Защита: НЕ УСТАНОВЛЕНА (журнал управляемых профилей отсутствует).'); return
+        trusted_dir(STATE)
+        if not os.access(STATE,os.R_OK|os.X_OK): fail('State directory is not readable')
+        paths=[p for p in glob.glob(os.path.join(STATE,'*.json')) if not domain or os.path.basename(p)==domain+'.json']
+        profiles=managed_profiles(domain)
+        if not paths:
+            print('Защита: НЕТ ЗАРЕГИСТРИРОВАННЫХ ПРОФИЛЕЙ.'); return
+        if len(profiles)!=len(paths): print('ВНИМАНИЕ: часть журналов не удалось проверить.')
+        for name,data,_ in profiles:
+            files=data['files']; verified=bool(files)
+            for entry in files:
+                try:
+                    path,body=entry
+                    trusted_dir(os.path.dirname(path)); st=os.lstat(path)
+                    if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or read_bytes(path)!=body.encode('ascii'): verified=False
+                except (GuardError,OSError,IOError,ValueError,TypeError,AttributeError): verified=False
+            mode=data.get('mode','legacy')
+            if not verified: status='НЕ ПОДТВЕРЖДЕНА: файлы отсутствуют или изменены'
+            elif mode=='observe': status='НАБЛЮДЕНИЕ (без отклонения запросов)'
+            else: status='УСТАНОВЛЕНА (файлы совпадают с журналом)'
+            print('  %s: %s'%(name,status))
+        print('Проверено состояние файлов на диске; активность правил в рабочих процессах отдельно не подтверждена.')
+    except (GuardError,OSError,IOError,ValueError,TypeError) as e:
+        print('Защита: СТАТУС НЕИЗВЕСТЕН; требуется проверка:',e)
 
 def show_managed(profiles):
     if not profiles: print('No readable managed profiles.'); return
@@ -723,6 +792,7 @@ def confirm():
         return False
 
 def apply(domain,profiles,crawlers,expected=None):
+    global RUN_RESULT
     plan=preflight(domain,profiles,crawlers)
     if expected is not None and plan!=expected: fail('Configuration changed after preview; run Server Guard again')
     _,targets,files=plan
@@ -733,6 +803,7 @@ def apply(domain,profiles,crawlers,expected=None):
     before_cpu=cpu()
     if preflight(domain,profiles,crawlers)!=plan: fail('Configuration changed during probes; no changes made')
     path=manifest(domain)
+    RUN_RESULT='Применение начато; при ошибке проверьте журнал и конфигурацию.'
     atomic_new(path,json.dumps({'domain':domain,'expires_at':int(time.time())+TTL if TTL else 0,'backend':BACKEND,'mode':'observe' if OBSERVE else POLICY,'files':[(p,decode(body)) for p,body in files]}).encode('ascii'),0o600)
     created=[]; reload_attempted=False
     try:
@@ -761,7 +832,8 @@ def apply(domain,profiles,crawlers,expected=None):
         rollback_files(created)
         if reload_attempted:
             backend_reload(BACKEND)
-        os.unlink(path); print('Changes rolled back.',file=sys.stderr); raise
+        os.unlink(path); RUN_RESULT='Применение не удалось; изменения откачены.'; print('Changes rolled back.',file=sys.stderr); raise
+    RUN_RESULT=('Наблюдение установлено (без отклонения запросов): ' if OBSERVE else 'Защита ПРИМЕНЕНА, проверка и reload выполнены: ')+domain
     print('APPLIED',domain,'profiles='+str(len(profiles)),'crawler_filter='+','.join(crawlers)); after_cpu=cpu()
     if before_cpu is not None and after_cpu is not None:
         print('MEASURED CPU before=%.1f%% after=%.1f%% change=%+.1f percentage points (short snapshots, not proof of causation)'%(before_cpu,after_cpu,after_cpu-before_cpu))
@@ -839,11 +911,18 @@ def expire_managed():
     finally: os.close(lock)
 
 def monitor(domain,interval,expire):
-    while True:
-        print('=== MONITOR UTC '+time.strftime('%Y-%m-%d %H:%M:%S',time.gmtime())+' ===')
-        cpu(); inspect(domain)
-        if expire: expire_managed()
-        sys.stdout.flush(); time.sleep(interval)
+    global RUN_RESULT
+    try:
+        while True:
+            print('=== MONITOR UTC '+time.strftime('%Y-%m-%d %H:%M:%S',time.gmtime())+' ===')
+            cpu(); candidates=inspect(domain)
+            if candidates: print('Найдены текущие кандидаты. Для применения запустите обычный интерактивный режим; монитор ничего не устанавливает.')
+            if expire: expire_managed()
+            print('Мониторинг: новые правила не применяются.')
+            sys.stdout.flush(); time.sleep(interval)
+    except KeyboardInterrupt:
+        print('\nМониторинг остановлен пользователем.')
+        if not expire: RUN_RESULT='Мониторинг остановлен; изменения не внесены.'
 
 def cloudflare_report(trusts):
     ranges=[]
@@ -892,7 +971,8 @@ def integration_hint():
     print('Cloudflare: rules use UA/PHP matching, not CF-Connecting-IP. No real_ip trust settings are modified.')
 
 def main():
-    global BACKEND,POLICY,RATE,ALLOW,TTL,EXTRA_INCLUDE,EXTRA_LOG,VERIFY_DNS,CF_CHECK,EXTERNAL_EXPIRY,WORDPRESS,OBSERVE,HISTORY,AUTO_SCAN,VERBOSE
+    global BACKEND,POLICY,RATE,ALLOW,TTL,EXTRA_INCLUDE,EXTRA_LOG,VERIFY_DNS,CF_CHECK,EXTERNAL_EXPIRY,WORDPRESS,OBSERVE,HISTORY,AUTO_SCAN,VERBOSE,FINAL_REPORT,RUN_RESULT
+    FINAL_REPORT=False; RUN_RESULT='Изменения не внесены.'
     parser=argparse.ArgumentParser(description='Server Guard '+VERSION+' — bounded local HTTP flood mitigation')
     parser.add_argument('--version',action='version',version=VERSION)
     parser.add_argument('--domain',help='Limit inspection to one exact vhost')
@@ -948,6 +1028,7 @@ def main():
     if args.rollback and (args.domain or args.block_crawlers or not valid_domain(args.rollback)): parser.error('Invalid rollback arguments')
     if args.block_crawlers and not (domain and args.apply): parser.error('--block-crawlers requires explicit --domain and --apply')
     if (args.apply or args.rollback) and os.geteuid()!=0: fail('Apply/rollback requires root')
+    FINAL_REPORT=True
     print('SERVER GUARD',VERSION,'mode='+('history' if HISTORY else 'list' if args.list else 'rollback' if args.rollback else 'expire' if args.expire_only else 'monitor' if args.monitor else 'dry-run' if args.dry_run else 'auto-approved' if args.yes else 'interactive'))
     if args.rollback:
         lock=state_setup()
@@ -990,6 +1071,7 @@ def main():
     print_platform()
     candidates=inspect(domain)
     if not candidates and not args.block_crawlers:
+        RUN_RESULT='Новых правил нет: подходящие текущие кандидаты не обнаружены.'
         print('Нет подходящего текущего профиля защиты. Изменения не внесены.'); cpu()
         if AUTO_SCAN: print('При повторении нагрузки запустите --monitor --interval 30 (только наблюдение) или повторите анализ.')
         return
@@ -1009,16 +1091,22 @@ def main():
     try: plan=preflight(result['domain'],result['selected'],crawlers)
     except (GuardError,OSError,IOError) as e:
         show_plan(result,crawlers,None)
+        RUN_RESULT='Защита не применена: безопасная интеграция не подтверждена.'
         print('Cannot apply safely:',e,'No changes.'); integration_hint(); return
     show_plan(result,crawlers,plan)
     if report_only or os.geteuid()!=0:
         print('PLAN ONLY; no changes.' if report_only else 'Root required to apply; no changes.'); return
     if AUTO_SCAN and not OBSERVE and POLICY=='rate': print('Будет ограничена частота только совпавших профилей; возможны ложные срабатывания. Для проверки без отклонения запросов используйте --apply --observe.')
-    if not args.yes and not confirm(): print('DECLINED; no configuration changed.'); return
+    if not args.yes and not confirm(): RUN_RESULT='Защита не применена: подтверждение не получено.'; print('DECLINED; no configuration changed.'); return
     lock=state_setup()
     try: apply(result['domain'],result['selected'],crawlers,expected=plan)
     finally: os.close(lock)
 if __name__=='__main__':
     try: main()
-    except (GuardError,OSError,IOError,KeyboardInterrupt) as e: print('ERROR:',e,file=sys.stderr); sys.exit(1)
+    except KeyboardInterrupt:
+        print('\nОперация прервана.',file=sys.stderr); sys.exit(130)
+    except (GuardError,OSError,IOError) as e:
+        print('ERROR:',e,file=sys.stderr); sys.exit(1)
+    finally:
+        if FINAL_REPORT: protection_status()
 PY
