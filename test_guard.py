@@ -12,7 +12,50 @@ def line(ip, ua=UA,path='/viewforum.php?token=hidden',status='200',stamp=STAMP):
     return '%s - - [%s] "GET %s HTTP/1.1" %s 100 "-" "%s"'%(ip,stamp,path,status,ua)
 class Tests(unittest.TestCase):
     def setUp(self):
-        scope.update(BACKEND='nginx',POLICY='block',RATE=5,ALLOW=[],TTL=0,EXTRA_INCLUDE=None,EXTRA_LOG=None,VERIFY_DNS=False,CF_CHECK=False,EXTERNAL_EXPIRY=False,WORDPRESS=False,OBSERVE=False,HISTORY=None)
+        scope.update(BACKEND='nginx',POLICY='block',RATE=5,ALLOW=[],TTL=0,EXTRA_INCLUDE=None,EXTRA_LOG=None,VERIFY_DNS=False,CF_CHECK=False,EXTERNAL_EXPIRY=False,WORDPRESS=False,OBSERVE=False,HISTORY=None,AUTO_SCAN=False,VERBOSE=True)
+    def test_auto_scan_generic_firefox_and_wordpress(self):
+        firefox='Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0'
+        with patch.dict(scope,{'AUTO_SCAN':True,'WORDPRESS':True}):
+            rows=[line('192.0.2.%d'%i,firefox,path='/article/%d'%i,status='503' if i<=45 else '200') for i in range(1,151)]
+            rows.append(line('198.51.100.1',path='/wp-content/image.jpg'))
+            a=scope['analyze'](rows,NOW)
+            self.assertTrue(a['wp_hint']); self.assertEqual(a['dynamic'],150)
+            self.assertEqual(a['selected'][0]['ua'],firefox)
+            self.assertEqual(a['selected'][0]['errors'],45)
+            self.assertTrue(any(x.startswith('5XX_ERRORS:') for x in a['signals']))
+            self.assertTrue(scope['eligible_ua'](firefox))
+            self.assertFalse(scope['eligible_ua'](firefox+'"; return 403;'))
+            self.assertFalse(scope['eligible_ua'](firefox+'$remote_addr'))
+            files=scope['config_files']('example.test',a['selected'],[('/tmp/test.conf',('127.0.0.1',80))])
+            self.assertIn(b'Firefox/140[.]0',files[0][1])
+    def test_auto_scan_non_profile_warnings_only(self):
+        with patch.dict(scope,{'AUTO_SCAN':True,'WORDPRESS':True}):
+            rows=[line('192.0.2.1','curl/8.0',path='/missing/%d'%i,status='404') for i in range(1,151)]
+            rows.extend([line('192.0.2.1','-',path='/wp-login.php').replace('"GET ','"POST ') for _ in range(120)])
+            a=scope['analyze'](rows,NOW)
+            self.assertFalse(a['selected']); self.assertFalse(a['crawlers'])
+            for expected in ('404_SCAN_OR_BROKEN_LINKS','CONCENTRATED_LOG_IP','METHOD_BURST','SENSITIVE_ENDPOINT_TRAFFIC','EMPTY_USER_AGENT'):
+                self.assertTrue(any(x.startswith(expected+':') for x in a['signals']),expected)
+    def test_auto_history_never_becomes_live_candidate(self):
+        stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime(NOW-600))
+        rows=[line('192.0.2.%d'%i,path='/tag/test',status='503',stamp=stamp) for i in range(1,151)]
+        with patch.dict(scope,{'AUTO_SCAN':True,'WORDPRESS':True,'HISTORY':None}):
+            self.assertFalse(scope['analyze'](rows,NOW)['selected'])
+            self.assertEqual(len(scope['earlier_sample'](rows,NOW)['selected']),1)
+            self.assertIsNone(scope['HISTORY'])
+    def test_default_command_enables_auto_without_flags(self):
+        seen=[]
+        def inspect(domain):
+            seen.append((domain,scope['AUTO_SCAN'],scope['WORDPRESS']))
+            return []
+        for args,expected in [([],('',True,True)),(['--php-only'],('',False,False)),(['--wordpress'],('',True,True))]:
+            with patch.object(scope['sys'],'argv',['guard']+args), patch.dict(scope,{'inspect':inspect,'print_platform':lambda:None,'detect_backend':lambda:'nginx','cpu':lambda:None,'managed_profiles':lambda d:[],'state_setup':lambda:self.fail('unexpected write')}):
+                scope['main']()
+            self.assertEqual(seen[-1],expected)
+    def test_multiple_candidates_no_implicit_choice(self):
+        profiles=[(100,{'domain':'a.test','selected':[],'crawlers':[]}),(90,{'domain':'b.test','selected':[],'crawlers':[]})]
+        with patch.object(scope['sys'],'argv',['guard','--dry-run']), patch.dict(scope,{'inspect':lambda d:profiles,'print_platform':lambda:None,'detect_backend':lambda:'nginx','preflight':lambda *a:self.fail('ambiguous plan'),'tty_choice':lambda *a:self.fail('dry-run prompt'),'state_setup':lambda:self.fail('unexpected write')}):
+            scope['main']()
     def test_wordpress_permalink_and_exclusions(self):
         with patch.dict(scope,{'WORDPRESS':True}):
             rows=[line('192.0.2.%d'%i,path='/tag/example-%d'%i,status='503' if i<=45 else '200') for i in range(1,151)]
