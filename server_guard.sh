@@ -71,7 +71,7 @@ def sample_file(path):
         return decode(f.read(MAX_BYTES)).splitlines()[-MAX_LINES:]
 
 def analyze(lines, now):
-    total=0; dynamic=0; rejected=0; groups={}; named={}; codes=collections.Counter(); routes=collections.Counter(); cache={}; search_ips=collections.Counter()
+    total=0; dynamic=0; rejected=0; groups={}; named={}; codes=collections.Counter(); routes=collections.Counter(); cache={}; search_ips=collections.Counter(); hot_ips=collections.Counter(); methods=collections.Counter()
     for line in lines:
         m=LOG.match(line)
         if not m: continue
@@ -79,7 +79,7 @@ def analyze(lines, now):
         if stamp not in cache: cache[stamp]=timestamp(stamp)
         ts=cache[stamp]
         if ts is None or ts<now-WINDOW or ts>now+5: continue
-        total+=1; codes[code]+=1
+        total+=1; codes[code]+=1; methods[method]+=1
         if SEARCH_CLAIM.search(ua):
             provider='google' if re.search('googlebot',ua,re.I) else 'yandex' if re.search('yandex',ua,re.I) else 'other'
             if provider!='other': search_ips[(provider,ip)]+=1
@@ -87,6 +87,7 @@ def analyze(lines, now):
         dyn=bool(DYNAMIC.search(path))
         if dyn: dynamic+=1
         if code in ('403','429','444'): rejected+=1; continue
+        if dyn: hot_ips[ip]+=1
         # Named crawlers must demonstrate excessive dynamic activity too.
         bot=KNOWN_PATTERN.search(ua)
         if bot and not SEARCH_CLAIM.search(ua):
@@ -114,7 +115,7 @@ def analyze(lines, now):
         if g['n']>=120 and g['dyn']*2>=g['n'] and peak>=60 and g['n']*10>=total:
             crawlers.append({'name':name,'requests':g['n'],'dynamic':g['dyn'],'peak':peak})
     crawlers.sort(key=lambda g:(-g['requests'],g['name']))
-    return {'total':total,'dynamic':dynamic,'rejected':rejected,'codes':dict(codes),'selected':selected[:12],'crawlers':crawlers,'search_ips':search_ips.most_common(SEARCH_LIMIT)}
+    return {'total':total,'dynamic':dynamic,'rejected':rejected,'codes':dict(codes),'selected':selected[:12],'crawlers':crawlers,'search_ips':search_ips.most_common(SEARCH_LIMIT),'hot_ips':hot_ips.most_common(8),'methods':dict(methods)}
 
 def discover_logs(domain, now):
     patterns=['/var/log/httpd/domains/*.log','/var/log/apache2/domains/*.log','/var/log/nginx/domains/*.log','/var/www/httpd-logs/*.access.log','/www/wwwlogs/*.log','/var/www/*/data/logs/*.access.log','/var/www/*/data/logs/*.log','/var/log/nginx/*.access.log','/var/log/nginx/*.log','/var/log/apache2/*.access.log','/var/log/httpd/*.access.log','/www/server/panel/vhost/logs/*.log','/var/log/fastpanel2/*.log']
@@ -151,6 +152,8 @@ def inspect(domain):
             print('  PROFILE requests=%d unique_ips=%d peak/min=%d route=%s UA=%s' % (g['requests'],g['ips'],g['peak'],g['route'],g['ua']))
         for g in result['crawlers']:
             print('  CRAWLER name=%s requests=%d peak/min=%d'%(g['name'],g['requests'],g['peak']))
+        if result['hot_ips']: print('  TOP_DYNAMIC_LOG_IPS (not a blocklist):',', '.join('%s=%d'%x for x in result['hot_ips']))
+        print('  HTTP_STATUS',json.dumps(result['codes'],sort_keys=True),'METHODS',json.dumps(result['methods'],sort_keys=True))
         if VERIFY_DNS:
             for (provider,ip),n in result['search_ips']:
                 key=(provider,ip)
@@ -186,30 +189,55 @@ def sections(dump):
     parts=re.split(r'^# configuration file ([^\n]+):\s*\n',dump,flags=re.M)
     return [(parts[i],parts[i+1]) for i in range(1,len(parts)-1,2)]
 
+def nginx_server_blocks(body):
+    # Tokenize existing configuration; only top-level directives belonging to
+    # a real HTTP server block are eligible. No edits to existing vhost files.
+    token=re.compile(r'''#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[{};]|[^\s{};#]+''')
+    stack=[]; words=[]; blocks=[]; includes=[]
+    for m in token.finditer(body):
+        t=m.group(0)
+        if t.startswith('#'): continue
+        if t=='{':
+            if not words: fail('Unrecognized nginx block')
+            stack.append({'name':words[0],'direct':[],'parents':[x['name'] for x in stack]}); words=[]
+        elif t=='}':
+            if not stack or words: fail('Unrecognized nginx nesting')
+            f=stack.pop()
+            if f['name']=='server' and f['parents'] in ([],['http']): blocks.append(f['direct'])
+        elif t==';':
+            clean=[x[1:-1] if len(x)>=2 and x[0]==x[-1] and x[0] in ('"',"'") else x for x in words]
+            if clean and clean[0]=='include' and len(clean)==2: includes.append(clean[1])
+            if stack and clean: stack[-1]['direct'].append(clean)
+            words=[]
+        else: words.append(t)
+    if stack or words: fail('Unrecognized nginx configuration nesting')
+    return blocks,includes
+
 def target_includes(dump,domain):
-    # Only known Vesta/Hestia server-level include conventions; no guessed edits.
     de=re.escape(domain); user=r'[A-Za-z0-9_-]+'
     allowed=re.compile(r'^/home/'+user+r'/conf/web/(?:(?:s?nginx\.'+de+r'\.conf\*?)|(?:'+de+r'/nginx(?:\.ssl)?\.conf_?\*))$')
-    results=[]
+    results=[]; patterns=[]; possible=[]
     for file,body in sections(dump):
-        names=re.findall(r'^\s*server_name\s+([^;\n]+);',body,re.M)
-        if not any(domain in n.split() for n in names): continue
-        if len(names)!=1 or len(re.findall(r'^\s*server\s*\{',body,re.M))!=1 or not set(names[0].split()).issubset({domain,'www.'+domain}):
-            fail('Shared or ambiguous vhost; manual integration required: '+file)
-        patterns=re.findall(r'^\s*include\s+([^;\s]+);',body,re.M)
-        matches=[p for p in patterns if (p.endswith('*') and allowed.match(p)) or (EXTRA_INCLUDE and p==EXTRA_INCLUDE) or (not EXTRA_INCLUDE and p.endswith('/*.conf') and domain in p.split('/'))]
+        # If a file contains only included fragment directives, parse those as
+        # well to find overlap. Unknown syntax causes conservative refusal.
+        blocks,inc=nginx_server_blocks(body); patterns.extend(inc)
+        possible.extend((file,b) for b in blocks)
+    for file,direct in possible:
+        names=[x[1:] for x in direct if x[0]=='server_name']
+        if not any(domain in n for n in names): continue
+        if len(names)!=1 or not set(names[0]).issubset({domain,'www.'+domain}): fail('Shared or ambiguous vhost: '+file)
+        declared=[x[1] for x in direct if x[0]=='include' and len(x)==2]
+        matches=[p for p in declared if (p.endswith('*') and allowed.match(p)) or (EXTRA_INCLUDE and p==EXTRA_INCLUDE) or (not EXTRA_INCLUDE and p.endswith('/*.conf') and domain in p.split('/'))]
         if len(matches)!=1: fail('No unique supported vhost include: '+file)
         pattern=matches[0]
-        # Ensure the same include isn't used by other config blocks.
-        if len(re.findall(r'^\s*include\s+'+re.escape(pattern)+r'\s*;',dump,re.M))!=1: fail('Shared include: '+pattern)
-        if not server_level_include(body,pattern): fail('Include is not uniquely at server scope: '+pattern)
-        for other in re.findall(r'(?m)^\s*include\s+([^;\s]+);',dump):
-            if other!=pattern and fnmatch.fnmatchcase(dest,other): fail('Overlapping include patterns: '+other)
         dest=pattern[:-6]+'server_guard.conf' if pattern.endswith('/*.conf') else pattern[:-1]+('server_guard' if pattern.endswith('_*') else '_server_guard')
+        if not os.path.isabs(dest) or patterns.count(pattern)!=1: fail('Shared or relative include: '+pattern)
+        if any(other!=pattern and fnmatch.fnmatchcase(dest,other) for other in patterns): fail('Overlapping include patterns for '+dest)
         listeners=[]
-        for addr,opts in re.findall(r'^\s*listen\s+([^;\s]+)([^;\n]*);',body,re.M):
-            if 'default_server' in opts: fail('Default vhost requires manual integration')
-            m=re.match(r'^(?:(\d{1,3}(?:\.\d{1,3}){3}|\*):)?(80|443)$',addr)
+        for x in direct:
+            if x[0]!='listen' or len(x)<2: continue
+            if 'default_server' in x[2:] or 'default' in x[2:]: fail('Default vhost requires manual integration')
+            m=re.match(r'^(?:(\d{1,3}(?:\.\d{1,3}){3}|\*):)?(80|443)$',x[1])
             if m:
                 ip,port=m.groups(); listeners.append((ip if ip not in (None,'*','0.0.0.0') else '127.0.0.1',int(port)))
         if not listeners: fail('No supported IPv4 HTTP(S) listener: '+file)
@@ -615,6 +643,15 @@ def cloudflare_report(trusts):
     print('Extra:',','.join(sorted(configured-official)) or 'none')
     print('Comparison of declared CIDRs only; not proof of effective proxy trust, routing or origin authentication.')
 
+def detect_backend():
+    # Nginx is preferred when both daemons run (usual reverse proxy layout).
+    for service,backend in [('nginx','nginx'),('apache2','apache'),('httpd','apache')]:
+        try:
+            rc,_,_=command(['systemctl','is-active',service],5)
+            if rc==0: return backend
+        except GuardError: pass
+    return 'nginx'
+
 def print_platform():
     panels=[('VestaCP','/usr/local/vesta'),('HestiaCP','/usr/local/hestia'),('ISPmanager','/usr/local/mgr5'),('FastPanel','/usr/local/fastpanel2'),('aaPanel','/www/server/panel')]
     print('PANEL_HINT',','.join(n for n,p in panels if os.path.isdir(p)) or 'none detected')
@@ -631,7 +668,7 @@ def print_platform():
             print('Guard does not read forwarding headers or rewrite proxy trust.')
             return
     except GuardError: pass
-    print('NGINX unavailable or configuration unreadable; report-only for Apache/other stacks.')
+    print('NGINX unavailable or configuration unreadable. Apache uses a separate dedicated-vhost adapter.')
 
 def integration_hint():
     print('For Apache-only servers use --backend apache --policy block --domain DOMAIN and a dedicated IncludeOptional SITE/*.conf; unknown layouts are report-only.')
@@ -653,17 +690,17 @@ def main():
     parser.add_argument('--ttl',type=int,default=0,help='Lifetime seconds; requires active expiry timer or --external-expiry')
     parser.add_argument('--external-expiry',action='store_true',help='Explicitly take responsibility for an external expiry worker')
     parser.add_argument('--cloudflare-check',action='store_true',help='Compare configured real_ip trust entries with official Cloudflare ranges (read-only HTTPS)')
-    parser.add_argument('--backend',choices=['nginx','apache'],default='nginx')
-    parser.add_argument('--policy',choices=['rate','block'],default='rate')
+    parser.add_argument('--backend',choices=['auto','nginx','apache'],default='auto')
+    parser.add_argument('--policy',choices=['rate','block'],help='Default: rate for nginx, block for Apache')
     parser.add_argument('--rate',type=int,help='Shared matched-profile requests per second (1-100)')
     parser.add_argument('--allow',action='append',default=[],help='Explicit IP/CIDR exemption (repeatable)')
     parser.add_argument('--verify-search',action='store_true',help='Bounded reverse and forward DNS checks for logged Google/Yandex claims')
     parser.add_argument('--include',help='Exact absolute existing unique server-level wildcard include')
     parser.add_argument('--log',help='Explicit access-log path, requires --domain')
     args=parser.parse_args()
-    BACKEND=args.backend; POLICY=args.policy; RATE=args.rate or 5; ALLOW=args.allow; TTL=args.ttl; EXTRA_INCLUDE=args.include; EXTRA_LOG=args.log; VERIFY_DNS=args.verify_search; CF_CHECK=args.cloudflare_check; EXTERNAL_EXPIRY=args.external_expiry
+    BACKEND=args.backend; POLICY=args.policy or 'rate'; RATE=args.rate or 5; ALLOW=args.allow; TTL=args.ttl; EXTRA_INCLUDE=args.include; EXTRA_LOG=args.log; VERIFY_DNS=args.verify_search; CF_CHECK=args.cloudflare_check; EXTERNAL_EXPIRY=args.external_expiry
     if args.rate is not None and not 1<=args.rate<=100: parser.error('Rate must be 1-100')
-    if args.rate is not None and POLICY!='rate': parser.error('--rate requires --policy rate')
+    if args.rate is not None and args.policy=='block': parser.error('--rate requires --policy rate')
     if not 30<=args.interval<=3600 or not 0<=TTL<=604800: parser.error('Invalid interval/TTL')
     if len(ALLOW)>64 or not all(valid_network(x) for x in ALLOW): parser.error('Invalid allowlist address/CIDR')
     if args.log and (not args.domain or not os.path.isabs(args.log)): parser.error('--log requires an absolute path and --domain')
@@ -682,6 +719,10 @@ def main():
         lock=state_setup(); rollback(args.rollback.lower()); os.close(lock); return
     if args.expire_only: expire_managed(); return
     if args.monitor: monitor(domain,args.interval,args.expire); return
+    if BACKEND=='auto': BACKEND=detect_backend()
+    if args.policy is None: POLICY='block' if BACKEND=='apache' else 'rate'
+    if args.rate is not None and POLICY!='rate': parser.error('--rate is only supported by Nginx')
+    print('BACKEND',BACKEND,'POLICY',POLICY)
     print_platform()
     candidates=inspect(domain)
     if not candidates and not args.block_crawlers: print('No matching suspicious pattern in the bounded recent sample. No changes.'); cpu(); return
