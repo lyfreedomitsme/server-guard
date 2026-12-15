@@ -12,7 +12,70 @@ def line(ip, ua=UA,path='/viewforum.php?token=hidden',status='200',stamp=STAMP):
     return '%s - - [%s] "GET %s HTTP/1.1" %s 100 "-" "%s"'%(ip,stamp,path,status,ua)
 class Tests(unittest.TestCase):
     def setUp(self):
-        scope.update(BACKEND='nginx',POLICY='block',RATE=5,ALLOW=[],TTL=0,EXTRA_INCLUDE=None,EXTRA_LOG=None,VERIFY_DNS=False,CF_CHECK=False,EXTERNAL_EXPIRY=False)
+        scope.update(BACKEND='nginx',POLICY='block',RATE=5,ALLOW=[],TTL=0,EXTRA_INCLUDE=None,EXTRA_LOG=None,VERIFY_DNS=False,CF_CHECK=False,EXTERNAL_EXPIRY=False,WORDPRESS=False,OBSERVE=False,HISTORY=None)
+    def test_wordpress_permalink_and_exclusions(self):
+        with patch.dict(scope,{'WORDPRESS':True}):
+            rows=[line('192.0.2.%d'%i,path='/tag/example-%d'%i,status='503' if i<=45 else '200') for i in range(1,151)]
+            rows.extend([line('198.51.100.1',path='/wp-admin/admin-ajax.php'),line('198.51.100.1',path='/wp-json/wp/v2/posts'),line('198.51.100.1',path='/index.php?rest_route=/wp/v2/posts'),line('198.51.100.1',path='/assets/image.jpg')])
+            a=scope['analyze'](rows,NOW)
+            self.assertEqual(a['dynamic'],150); self.assertEqual(a['selected'][0]['ips'],151)
+            self.assertEqual(a['selected'][0]['errors'],45); self.assertEqual(a['wp_routes']['REST'],2)
+            self.assertFalse(scope['is_dynamic']('/category/example','POST'))
+            self.assertTrue(scope['is_dynamic']('/article.html','GET'))
+            self.assertTrue(scope['is_dynamic']('/?s=example','GET'))
+            self.assertFalse(scope['is_dynamic']('/style.css?v=1','GET'))
+            self.assertEqual(a['minutes'][0][2],45)
+    def test_historical_window_report_only(self):
+        past=NOW-3600
+        stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime(past))
+        with patch.dict(scope,{'HISTORY':(past-10,past+10),'WORDPRESS':True}):
+            a=scope['analyze']([line('192.0.2.1',path='/tag/test',stamp=stamp,status='503'),line('192.0.2.2')],NOW)
+            self.assertEqual(a['total'],1); self.assertEqual(a['codes']['503'],1)
+        argv=['guard','--domain','example.test','--log','/tmp/access.log','--since','2026-12-15T14:25:00Z','--until','2026-12-15T14:35:00Z','--wordpress']
+        with patch.object(scope['sys'],'argv',argv), patch.dict(scope,{'inspect':lambda d:[], 'state_setup':lambda:self.fail('history must not write state'), 'preflight':lambda *a:self.fail('history must not prepare live rules')}):
+            scope['main']()
+        with patch.object(scope['sys'],'argv',argv+['--apply']):
+            with self.assertRaises(SystemExit): scope['main']()
+    def test_repeat_menu_safe_default_and_confirm(self):
+        profiles=[('example.test',{'domain':'example.test','backend':'nginx','files':[['/tmp/owned.conf','text']]},'snapshot')]
+        for choices in ([''],['0'],['2','1','n'],['2','99']):
+            with patch.dict(scope,{'tty_choice':lambda prompt:choices.pop(0),'state_setup':lambda:self.fail('no approval')}):
+                self.assertFalse(scope['repeat_menu'](profiles))
+        with patch.dict(scope,{'tty_choice':lambda prompt:'1','state_setup':lambda:self.fail('report-only')}):
+            self.assertTrue(scope['repeat_menu'](profiles))
+        choices=['2','1','yes']; removed=[]
+        with patch.dict(scope,{'tty_choice':lambda prompt:choices.pop(0),'state_setup':lambda:os.open('/dev/null',os.O_RDONLY),'managed_profiles':lambda d:profiles,'rollback':removed.append}):
+            self.assertFalse(scope['repeat_menu'](profiles))
+        self.assertEqual(removed,['example.test'])
+        choices=['2','1','yes']
+        with patch.dict(scope,{'tty_choice':lambda prompt:choices.pop(0),'state_setup':lambda:os.open('/dev/null',os.O_RDONLY),'managed_profiles':lambda d:[],'rollback':lambda d:self.fail('stale state')}):
+            with self.assertRaises(scope['GuardError']): scope['repeat_menu'](profiles)
+    def test_wordpress_nginx_rate_and_observe(self):
+        if not pathlib.Path('/usr/sbin/nginx').exists(): self.skipTest('nginx missing')
+        for observe in (False,True):
+            with tempfile.TemporaryDirectory() as td:
+                p=pathlib.Path(td); (p/'www').mkdir(); (p/'www'/'index.php').write_text('ok')
+                (p/'www'/'image.jpg').write_text('static'); (p/'www'/'wp-login.php').write_text('login')
+                sock=socket.socket(); sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]; sock.close()
+                with patch.dict(scope,{'WORDPRESS':True,'POLICY':'rate','RATE':1,'OBSERVE':observe}):
+                    files=scope['config_files']('example.test',[{'ua':UA}],[(str(p/'snippet.conf'),('127.0.0.1',port))])
+                (p/'map.conf').write_bytes(files[0][1]); (p/'snippet.conf').write_bytes(files[1][1])
+                (p/'nginx.conf').write_text('pid '+td+'/nginx.pid; error_log '+td+'/error.log; events {} http { access_log off; include '+td+'/map.conf; server { listen 127.0.0.1:'+str(port)+'; server_name example.test; include '+td+'/snippet.conf; location / { root '+td+'/www; try_files $uri /index.php; } } }')
+                args=['/usr/sbin/nginx','-p',td+'/', '-c',str(p/'nginx.conf')]
+                subprocess.check_call(args+['-t']); proc=subprocess.Popen(args+['-g','daemon off; master_process off;'])
+                try:
+                    time.sleep(.2)
+                    def req(ua,path): return subprocess.check_output(['curl','-q','--noproxy','*','-s','-o','/dev/null','-w','%{http_code}','-A',ua,'http://127.0.0.1:%d%s'%(port,path)]).decode()
+                    codes=[req(UA,'/tag/example') for _ in range(12)]
+                    self.assertIn('200',codes)
+                    if observe: self.assertEqual(set(codes),{'200'})
+                    else: self.assertIn('429',codes)
+                    self.assertEqual(req(UA,'/image.jpg'),'200')
+                    self.assertEqual(req(UA,'/wp-login.php'),'200')
+                    self.assertEqual(req(UA,'/wp-json/wp/v2/posts'),'200')
+                    self.assertEqual(req('Mozilla/5.0','/tag/example'),'200')
+                finally: proc.terminate(); proc.wait(timeout=5)
+                if observe: self.assertIn('dry run',(p/'error.log').read_text())
     def test_detect(self):
         rows=[line('192.0.2.%d'%i) for i in range(1,151)]+[line('198.51.100.1','Googlebot')]
         a=scope['analyze'](rows,NOW); self.assertEqual(a['total'],151); self.assertEqual(len(a['selected']),1); self.assertEqual(a['selected'][0]['ips'],150); self.assertEqual(a['selected'][0]['route'],'/viewforum.php'); self.assertNotIn('hidden',str(a))
