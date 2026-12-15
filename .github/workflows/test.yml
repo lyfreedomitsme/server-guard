@@ -15,7 +15,7 @@ jobs:
       - run: bash -n server_guard.sh
       - run: bash server_guard.sh --version
       - run: sudo python3 test_guard.py
-  legacy:
+  centos-stream:
     runs-on: ubuntu-24.04
     container: quay.io/centos/centos:stream9
     steps:
@@ -24,3 +24,9 @@ jobs:
       - run: bash -n server_guard.sh
       - run: bash server_guard.sh --version
       - run: python3 test_guard.py
+  centos7:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" centos:7 bash -c 'cd /src && bash --version && python --version && bash -n server_guard.sh && bash server_guard.sh --version && python test_guard_legacy.py'
