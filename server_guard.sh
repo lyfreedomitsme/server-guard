@@ -25,7 +25,7 @@ EXTERNAL_EXPIRY = False
 WORDPRESS = False
 AUTO_SCAN = False
 VERBOSE = True
-LOOKBACK = 1800
+LOOKBACK = 3600
 OBSERVE = False
 HISTORY = None
 HISTORY_MAX_BYTES = 128*1024*1024
@@ -144,7 +144,7 @@ def signal_summary(codes,total,all_ips,all_routes,ip_peaks,route_peaks,method_pe
     return signals
 
 def analyze(lines, now):
-    total=0; dynamic=0; rejected=0; groups={}; named={}; codes=collections.Counter(); routes=collections.Counter(); cache={}; search_ips=collections.Counter(); hot_ips=collections.Counter(); methods=collections.Counter(); minute_codes=collections.Counter(); wp_routes=collections.Counter(); all_ips=collections.Counter(); all_routes=collections.Counter(); ip_minutes=collections.Counter(); route_minutes=collections.Counter(); method_minutes=collections.Counter(); ip_peaks={}; route_peaks={}; method_peaks={}; wp_hint=False
+    total=0; dynamic=0; rejected=0; groups={}; named={}; codes=collections.Counter(); routes=collections.Counter(); cache={}; search_ips=collections.Counter(); hot_ips=collections.Counter(); methods=collections.Counter(); minute_codes=collections.Counter(); wp_routes=collections.Counter(); all_ips=collections.Counter(); all_routes=collections.Counter(); ip_minutes=collections.Counter(); route_minutes=collections.Counter(); method_minutes=collections.Counter(); ip_peaks={}; route_peaks={}; method_peaks={}; wp_hint=False; agent_counts=collections.Counter(); blank_agents=0
     start,end=HISTORY if HISTORY else (now-WINDOW,now+5)
     for line in lines:
         m=LOG.match(line)
@@ -162,6 +162,8 @@ def analyze(lines, now):
         if lower.startswith(('/wp-admin/','/wp-content/','/wp-includes/','/wp-json/','/wp-login.php','/xmlrpc.php','/wp-cron.php')) or lower in ('/wp-json','/wp-admin'): wp_hint=True
         if AUTO_SCAN:
             route=path[:160]
+            agent_counts[ua[:256]]+=1
+            if ua in ('','-'): blank_agents+=1
             all_ips[ip]+=1; all_routes[route]+=1
             minute=ts//60
             for key,counts,peaks in ((ip,ip_minutes,ip_peaks),(route,route_minutes,route_peaks),(method,method_minutes,method_peaks)):
@@ -203,6 +205,13 @@ def analyze(lines, now):
     profiles.sort(key=lambda g:(-g['errors'],-g['requests'],g['ua']))
     minutes=[(time.strftime('%Y-%m-%dT%H:%MZ',time.gmtime(m*60)),minute_codes[(m,'other')]+minute_codes[(m,'5xx')],minute_codes[(m,'5xx')]) for m in sorted(set(m for m,_ in minute_codes))]
     signals=signal_summary(codes,total,all_ips,all_routes,ip_peaks,route_peaks,method_peaks,minutes,wp_routes) if AUTO_SCAN else []
+    if AUTO_SCAN and total:
+        if blank_agents>=60 and blank_agents*5>=total: signals.append('EMPTY_USER_AGENT: %d requests (not a blocklist)'%blank_agents)
+        if agent_counts:
+            agent,count=agent_counts.most_common(1)[0]
+            if count>=120 and count*2>=total and not eligible_ua(agent) and not SEARCH_CLAIM.search(agent):
+                signals.append('CONCENTRATED_OTHER_UA: %d requests; inspect client/API before limiting'%count)
+        if total>=300 and len(agent_counts)*2>=total: signals.append('HIGH_UA_VARIETY: %d distinct UA for %d requests (review possible rotation)'%(len(agent_counts),total))
     return {'signals':signals,'wp_hint':wp_hint,'wp_routes':dict(wp_routes),'profiles':profiles[:12],'minutes':minutes,'total':total,'dynamic':dynamic,'rejected':rejected,'codes':dict(codes),'selected':selected[:12],'crawlers':crawlers,'search_ips':search_ips.most_common(SEARCH_LIMIT),'hot_ips':hot_ips.most_common(8),'methods':dict(methods)}
 
 def discover_logs(domain, now):
@@ -222,7 +231,7 @@ def discover_logs(domain, now):
             if not valid_domain(d) or (domain and d.lower()!=domain): continue
             try:
                 st=os.stat(p)
-                if not stat.S_ISREG(st.st_mode) or st.st_mtime<now-WINDOW-60: continue
+                if not stat.S_ISREG(st.st_mode) or st.st_mtime<now-(LOOKBACK if AUTO_SCAN else WINDOW)-60: continue
                 if (st.st_dev,st.st_ino) in seen or d.lower() in seen_domains: continue
                 seen.add((st.st_dev,st.st_ino)); seen_domains.add(d.lower()); found.append((st.st_mtime,d.lower(),p))
             except OSError: continue
@@ -254,7 +263,8 @@ def inspect(domain):
         if AUTO_SCAN and not HISTORY:
             print('\n=== %s | %s ==='%(d,'WordPress markers detected' if result['wp_hint'] else 'generic public routes (CMS not confirmed)'))
             print('Запросы за 5 мин: %d | потенциально динамические: %d | ошибки 5xx: %d | 404: %d'%(result['total'],result['dynamic'],errors,result['codes'].get('404',0)))
-            if len(lines)>=MAX_LINES: print('WARNING: log sample line limit reached; counts may be incomplete.')
+            if len(lines)>=MAX_LINES or os.stat(p).st_size>MAX_BYTES: print('Ограничение выборки: анализируется хвост лога, возможны неполные данные.')
+            if not result['total']: print('Нет распознанных запросов в текущем окне; проверьте формат/время лога.')
             if result['selected'] or result['crawlers']:
                 print('Найдены подозрительные группы запросов; доступна проверка плана защиты.')
                 for g in result['selected']:
@@ -262,13 +272,17 @@ def inspect(domain):
                 for g in result['crawlers']: print('  Краулер: %s, %d запросов, пик %d/мин'%(g['name'],g['requests'],g['peak']))
             elif signals: print('Есть признаки аномалии; безопасный автоматический профиль не найден.')
             else: print('Признаков флуда по текущим порогам не обнаружено.')
-            for signal in signals: print('  WARNING:',signal)
+            signal_labels={'5XX_ERRORS':'Ошибки серверной обработки','404_SCAN_OR_BROKEN_LINKS':'Много 404: возможен сканер или битые ссылки','HIGH_REQUEST_RATE':'Высокая частота запросов','CONCENTRATED_LOG_IP':'Концентрация запросов на одном IP (возможен прокси)','HOT_ENDPOINT':'Частые запросы к одному адресу','METHOD_BURST':'Всплеск запросов по HTTP-методу','SENSITIVE_ENDPOINT_TRAFFIC':'Нагрузка на служебный/API маршрут','EMPTY_USER_AGENT':'Запросы без User-Agent','CONCENTRATED_OTHER_UA':'Концентрация запросов другого клиента/API','HIGH_UA_VARIETY':'Высокое разнообразие User-Agent'}
+            for signal in signals:
+                kind,detail=signal.split(': ',1)
+                print('  ВНИМАНИЕ:',signal_labels.get(kind,kind),'|',detail)
             if not score and lines:
                 old=earlier_sample(lines,now)
                 old_errors=sum(n for c,n in old['codes'].items() if c.startswith('5'))
                 if old['selected'] or old['crawlers'] or old_errors>=10:
                     older_hits+=1
-                    print('  Ранее (до 30 мин, ограниченная выборка): %d ошибок 5xx, %d подозрительных групп. Старые данные не применяются как текущая защита.'%(old_errors,len(old['selected'])+len(old['crawlers'])))
+                    print('  Ранее (до 60 мин, ограниченная выборка): %d ошибок 5xx, %d подозрительных групп. Старые данные не применяются как текущая защита.'%(old_errors,len(old['selected'])+len(old['crawlers'])))
+                    for g in old['selected'][:3]: print('  Ранее: %d запросов, %d IP из лога, %d ошибок 5xx, пик %d/мин'%(g['requests'],g['ips'],g['errors'],g['peak']))
         if VERBOSE or HISTORY or not AUTO_SCAN:
             print('LOG %s requests=%d dynamic=%d already_rejected=%d suspicious=%d' % (p,result['total'],result['dynamic'],result['rejected'],score))
             for g in result['selected']:
@@ -873,7 +887,7 @@ def print_platform():
     print('NGINX unavailable or configuration unreadable. Apache uses a separate dedicated-vhost adapter.')
 
 def integration_hint():
-    print('For Apache-only servers use --backend apache --policy block --domain DOMAIN and a dedicated IncludeOptional SITE/*.conf; unknown layouts are report-only.')
+    print('For Apache-only servers use --php-only --backend apache --policy block --domain DOMAIN and a dedicated IncludeOptional SITE/*.conf; unknown layouts are report-only.')
     print('Apache mod_ratelimit controls bandwidth, not request frequency.')
     print('Cloudflare: rules use UA/PHP matching, not CF-Connecting-IP. No real_ip trust settings are modified.')
 
@@ -934,7 +948,7 @@ def main():
     if args.rollback and (args.domain or args.block_crawlers or not valid_domain(args.rollback)): parser.error('Invalid rollback arguments')
     if args.block_crawlers and not (domain and args.apply): parser.error('--block-crawlers requires explicit --domain and --apply')
     if (args.apply or args.rollback) and os.geteuid()!=0: fail('Apply/rollback requires root')
-    print('SERVER GUARD',VERSION,'mode='+('rollback' if args.rollback else 'expire' if args.expire_only else 'monitor' if args.monitor else 'dry-run' if args.dry_run else 'auto-approved' if args.yes else 'interactive'))
+    print('SERVER GUARD',VERSION,'mode='+('history' if HISTORY else 'list' if args.list else 'rollback' if args.rollback else 'expire' if args.expire_only else 'monitor' if args.monitor else 'dry-run' if args.dry_run else 'auto-approved' if args.yes else 'interactive'))
     if args.rollback:
         lock=state_setup()
         try: rollback(args.rollback.lower())
@@ -949,8 +963,11 @@ def main():
             print('=== SYSSTAT ARCHIVE CONTEXT (verify date/timezone in header; interval averages, not per-request causality) ===')
             try:
                 if not stat.S_ISREG(os.stat(args.sar_file).st_mode): fail('Not a regular sysstat archive')
+                start_context=max(HISTORY[0]-900,HISTORY[0]-(HISTORY[0]%86400))
+                start_clock=time.strftime('%H:%M:%S',time.gmtime(start_context))
+                print('SYSSTAT context includes up to 15 minutes before the requested interval.')
                 for flag in ('-q','-u','-r'):
-                    rc,out,err=command(['env','TZ=UTC','S_TIME_FORMAT=ISO','sar',flag,'-f',args.sar_file,'-s',args.since[11:19],'-e',args.until[11:19]],30)
+                    rc,out,err=command(['env','TZ=UTC','S_TIME_FORMAT=ISO','sar',flag,'-f',args.sar_file,'-s',start_clock,'-e',args.until[11:19]],30)
                     print('SYSSTAT',flag)
                     if rc: print('SYSSTAT unavailable, exit='+str(rc))
                     elif len(out.strip().splitlines())<4: print(out,'No archive samples in requested interval; use a wider window.')
@@ -973,7 +990,9 @@ def main():
     print_platform()
     candidates=inspect(domain)
     if not candidates and not args.block_crawlers:
-        print('Нет подходящего текущего профиля защиты. Изменения не внесены.'); cpu(); return
+        print('Нет подходящего текущего профиля защиты. Изменения не внесены.'); cpu()
+        if AUTO_SCAN: print('При повторении нагрузки запустите --monitor --interval 30 (только наблюдение) или повторите анализ.')
+        return
     if len(candidates)>1:
         print('Кандидаты защиты (выберите один домен; планы не объединяются автоматически):')
         for i,(_,candidate) in enumerate(candidates,1): print('%d) %s — %d совпавших запросов'%(i,candidate['domain'],candidates[i-1][0]))
@@ -994,6 +1013,7 @@ def main():
     show_plan(result,crawlers,plan)
     if report_only or os.geteuid()!=0:
         print('PLAN ONLY; no changes.' if report_only else 'Root required to apply; no changes.'); return
+    if AUTO_SCAN and not OBSERVE and POLICY=='rate': print('Будет ограничена частота только совпавших профилей; возможны ложные срабатывания. Для проверки без отклонения запросов используйте --apply --observe.')
     if not args.yes and not confirm(): print('DECLINED; no configuration changed.'); return
     lock=state_setup()
     try: apply(result['domain'],result['selected'],crawlers,expected=plan)
