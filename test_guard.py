@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import os, pathlib, tempfile, time, subprocess, socket, unittest
+import os, pathlib, tempfile, time, subprocess, socket, unittest, io
 from unittest.mock import patch
 BASE=pathlib.Path(__file__).resolve().parent
 scope={'__name__':'fixture'}
@@ -45,6 +45,32 @@ class Tests(unittest.TestCase):
                 self.assertTrue(all(os.path.exists(f) for f,_ in files)); self.assertTrue(os.path.exists(manifest))
                 scope['rollback']('example.test')
                 self.assertFalse(any(os.path.exists(f) for f,_ in files)); self.assertFalse(os.path.exists(manifest))
+    def test_confirmation_defaults_no(self):
+        for answer, expected in [('',False),('\n',False),('n\n',False),('no\n',False),('maybe\n',False),('y\n',True),('YES\n',True)]:
+            with patch('builtins.open',return_value=io.StringIO(answer)) as f:
+                self.assertEqual(scope['confirm'](),expected)
+                f.assert_called_once_with('/dev/tty','r')
+        with patch('builtins.open',side_effect=OSError('no tty')):
+            self.assertFalse(scope['confirm']())
+    def test_coverage(self):
+        rows=[line('192.0.2.%d'%i) for i in range(1,151)]+[line('198.51.100.1','DotBot/1.2') for _ in range(150)]+[line('198.51.100.2','Googlebot')]
+        a=scope['analyze'](rows,NOW)
+        self.assertEqual(scope['estimate'](a,['DotBot']),(300,301,300,301))
+        self.assertEqual(scope['estimate'](a,[]),(150,301,150,301))
+    def test_no_write_without_approval(self):
+        result={'domain':'example.test','selected':[{'ua':UA,'route':'/viewforum.php','dynamic':150}], 'crawlers':[], 'total':150,'dynamic':150}
+        plan=('hash',[],[])
+        for argv in (['guard'],['guard','--apply'],['guard','--dry-run']):
+            with patch.dict(scope,{'inspect':lambda d:[(150,result)],'preflight':lambda *a:plan,'show_plan':lambda *a:None,'confirm':lambda:False}), patch.object(os,'geteuid',return_value=0), patch.object(scope['sys'],'argv',argv), patch.dict(scope,{'state_setup':lambda:self.fail('state write without approval'),'apply':lambda *a,**kw:self.fail('apply without approval')}):
+                scope['main']()
+    def test_no_write_when_preview_stale(self):
+        with patch.dict(scope,{'preflight':lambda *a:('changed',[],[]),'atomic_new':lambda *a:self.fail('write with stale preview')}):
+            with self.assertRaisesRegex(scope['GuardError'],'changed after preview'):
+                scope['apply']('example.test',[],[],expected=('old',[],[]))
+    def test_yes_requires_apply(self):
+        with patch.object(scope['sys'],'argv',['guard','--yes']):
+            with self.assertRaises(SystemExit) as exc: scope['main']()
+            self.assertEqual(exc.exception.code,2)
     def test_timezone(self):
         self.assertEqual(scope['timestamp']('15/Dec/2026:16:00:00 +0300'),scope['timestamp']('15/Dec/2026:13:00:00 +0000'))
     def test_vhost(self):
