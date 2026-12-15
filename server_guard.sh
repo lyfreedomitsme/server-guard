@@ -656,6 +656,7 @@ def protection_status(domain=''):
         if not os.path.lexists(STATE):
             print('Защита: НЕ УСТАНОВЛЕНА (журнал управляемых профилей отсутствует).'); return
         trusted_dir(STATE)
+        if not os.access(STATE,os.R_OK|os.X_OK): fail('State directory is not readable')
         paths=[p for p in glob.glob(os.path.join(STATE,'*.json')) if not domain or os.path.basename(p)==domain+'.json']
         profiles=managed_profiles(domain)
         if not paths:
