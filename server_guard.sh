@@ -9,7 +9,7 @@ else echo 'Server Guard needs Python 2.7 or 3 (no automatic package installs).' 
 exec "$PY" - "$@" <<'PY'
 from __future__ import print_function
 import argparse, calendar, collections, datetime, errno, fcntl, glob, hashlib
-import json, os, re, stat, subprocess, sys, tempfile, time, socket
+import json, os, re, stat, subprocess, sys, tempfile, time, socket, fnmatch
 VERSION = '0.8.0'
 POLICY = 'block'
 RATE = 5
@@ -136,7 +136,7 @@ def discover_logs(domain, now):
     return sorted(found, reverse=True)[:MAX_FILES]
 
 def inspect(domain):
-    now=int(time.time()); best={}
+    now=int(time.time()); best={}; dns_cache={}
     for _,d,p in discover_logs(domain,now):
         try: result=analyze(sample_file(p),now)
         except (OSError, IOError): print('Unreadable log:',p); continue
@@ -149,7 +149,9 @@ def inspect(domain):
             print('  CRAWLER name=%s requests=%d peak/min=%d'%(g['name'],g['requests'],g['peak']))
         if VERIFY_DNS:
             for (provider,ip),n in result['search_ips']:
-                print('SEARCH_DNS provider=%s ip=%s requests=%d status=%s (logged address only)'%(provider,ip,n,verify_search(provider,ip)))
+                key=(provider,ip)
+                if key not in dns_cache and len(dns_cache)<SEARCH_LIMIT: dns_cache[key]=verify_search(provider,ip)
+                print('SEARCH_DNS provider=%s ip=%s requests=%d status=%s (logged address only)'%(provider,ip,n,dns_cache.get(key,'not-checked-budget')))
         if score and (d not in best or score>best[d][0]): best[d]=(score,result)
     return sorted(best.values(),key=lambda x:(-x[0],x[1]['domain']))
 
@@ -197,6 +199,8 @@ def target_includes(dump,domain):
         # Ensure the same include isn't used by other config blocks.
         if len(re.findall(r'^\s*include\s+'+re.escape(pattern)+r'\s*;',dump,re.M))!=1: fail('Shared include: '+pattern)
         if not server_level_include(body,pattern): fail('Include is not uniquely at server scope: '+pattern)
+        for other in re.findall(r'(?m)^\s*include\s+([^;\s]+);',dump):
+            if other!=pattern and fnmatch.fnmatchcase(dest,other): fail('Overlapping include patterns: '+other)
         dest=pattern[:-6]+'server_guard.conf' if pattern.endswith('/*.conf') else pattern[:-1]+('server_guard' if pattern.endswith('_*') else '_server_guard')
         listeners=[]
         for addr,opts in re.findall(r'^\s*listen\s+([^;\s]+)([^;\n]*);',body,re.M):
@@ -300,9 +304,9 @@ def rollback(domain):
 def preflight(domain,profiles,crawlers):
     required(['systemctl','is-active','nginx'])
     dump=nginx_dump()
-    if POLICY=='rate' and re.search(r'(?m)^\s*limit_req(?:\s|_status\s|_dry_run\s)',dump):
+    if POLICY=='rate' and re.search(r'(?m)(?:^|[;{}])\s*limit_req(?:\s|_status\s|_dry_run\s)',dump):
         fail('Existing limit_req policy detected; refusing to override inheritance. Use explicit --policy block or integrate manually.')
-    if ALLOW and re.search(r'(?im)^\s*real_ip_header\s+',dump):
+    if ALLOW and re.search(r'(?im)(?:^|[;{}])\s*(?:real_ip_header|set_real_ip_from|real_ip_recursive)\s+',dump):
         fail('IP allowlist with a configured proxy chain requires manual trust review; no automatic changes')
     targets=target_includes(dump,domain); files=config_files(domain,profiles,targets,crawlers)
     for p,_ in files:
@@ -341,6 +345,7 @@ def show_plan(result,crawlers,plan):
     if TTL: print('Expiry requires an active Server Guard timer or a running --monitor --expire process; rules remain until cleanup actually runs.')
     print('Scope: one vhost; browser signatures only on PHP routes; selected named crawlers on that vhost. Rollback: --rollback '+result['domain'])
     if POLICY=='rate': print('Coverage estimates matched traffic, not rejected traffic; burst allowance and timing affect the result.')
+    if ALLOW: print('Allowlist exclusions are not subtracted from sample coverage.')
     print('Risk: User-Agent can be spoofed; legitimate visitors may match. No firewall, SSH, SWAP, DNS or database configuration changes.')
 
 def confirm():
@@ -471,6 +476,21 @@ def monitor(domain,interval,expire):
         if expire: expire_managed()
         sys.stdout.flush(); time.sleep(interval)
 
+def print_platform():
+    panels=[('VestaCP','/usr/local/vesta'),('HestiaCP','/usr/local/hestia'),('ISPmanager','/usr/local/mgr5'),('FastPanel','/usr/local/fastpanel2'),('aaPanel','/www/server/panel')]
+    print('PANEL_HINT',','.join(n for n,p in panels if os.path.isdir(p)) or 'none detected')
+    try:
+        rc,dump,_=command(['nginx','-T'])
+        if rc==0:
+            headers=re.findall(r'(?im)^\s*real_ip_header\s+([^;\s]+)\s*;',dump)
+            trusts=re.findall(r'(?im)^\s*set_real_ip_from\s+([^;\s]+)\s*;',dump)
+            print('NGINX_PROXY', 'Cloudflare header configured' if any(x.lower()=='cf-connecting-ip' for x in headers) else 'real_ip header present' if headers else 'no explicit real_ip header', 'trusted_entries='+str(len(trusts)), '(not a trust-chain validation)')
+            if any(x in ('0.0.0.0/0','::/0') for x in trusts): print('WARNING: all-address proxy trust found; review real_ip settings')
+            print('Guard does not read forwarding headers or rewrite proxy trust.')
+            return
+    except GuardError: pass
+    print('NGINX unavailable or configuration unreadable; report-only for Apache/other stacks.')
+
 def integration_hint():
     print('Apache/other panels: analysis only unless a unique server-scope Nginx include is explicitly supplied.')
     print('Apache mod_ratelimit controls bandwidth, not request frequency.')
@@ -498,10 +518,11 @@ def main():
     args=parser.parse_args()
     POLICY=args.policy; RATE=args.rate or 5; ALLOW=args.allow; TTL=args.ttl; EXTRA_INCLUDE=args.include; EXTRA_LOG=args.log; VERIFY_DNS=args.verify_search
     if args.rate is not None and not 1<=args.rate<=100: parser.error('Rate must be 1-100')
+    if args.rate is not None and POLICY!='rate': parser.error('--rate requires --policy rate')
     if not 30<=args.interval<=3600 or not 0<=TTL<=604800: parser.error('Invalid interval/TTL')
     if len(ALLOW)>64 or not all(valid_network(x) for x in ALLOW): parser.error('Invalid allowlist address/CIDR')
     if args.log and (not args.domain or not os.path.isabs(args.log)): parser.error('--log requires an absolute path and --domain')
-    if EXTRA_INCLUDE and (not args.domain or not re.match(r'^/[A-Za-z0-9_./-]+(?:\*|\*\.conf)$',EXTRA_INCLUDE) or '/..' in EXTRA_INCLUDE): parser.error('Invalid explicit include; --domain required')
+    if EXTRA_INCLUDE and (not args.domain or not re.match(r'^/[A-Za-z0-9_./-]+(?:\*|\*\.conf)$',EXTRA_INCLUDE) or '/..' in EXTRA_INCLUDE or EXTRA_INCLUDE.endswith('/*')): parser.error('Invalid explicit include; --domain required')
     if args.expire and not args.monitor: parser.error('--expire requires --monitor')
     if (args.expire or args.expire_only) and os.geteuid()!=0: fail('Expiry requires root')
     domain=(args.domain or '').lower()
@@ -510,13 +531,14 @@ def main():
     if args.rollback and (args.domain or args.block_crawlers or not valid_domain(args.rollback)): parser.error('Invalid rollback arguments')
     if args.block_crawlers and not (domain and args.apply): parser.error('--block-crawlers requires explicit --domain and --apply')
     if (args.apply or args.rollback) and os.geteuid()!=0: fail('Apply/rollback requires root')
-    print('SERVER GUARD',VERSION,'mode='+('rollback' if args.rollback else 'dry-run' if args.dry_run else 'auto-approved' if args.yes else 'interactive'))
+    print('SERVER GUARD',VERSION,'mode='+('rollback' if args.rollback else 'expire' if args.expire_only else 'monitor' if args.monitor else 'dry-run' if args.dry_run else 'auto-approved' if args.yes else 'interactive'))
     if args.rollback:
         lock=state_setup(); rollback(args.rollback.lower()); os.close(lock); return
     if args.expire_only: expire_managed(); return
     if args.monitor: monitor(domain,args.interval,args.expire); return
+    print_platform()
     candidates=inspect(domain)
-    if not candidates and not args.block_crawlers: print('No matching suspicious pattern in the bounded recent sample. No changes.'); return
+    if not candidates and not args.block_crawlers: print('No matching suspicious pattern in the bounded recent sample. No changes.'); cpu(); return
     result=candidates[0][1] if candidates else {'domain':domain,'selected':[],'crawlers':[]}
     crawlers=KNOWN_CRAWLERS if args.block_crawlers else [g['name'] for g in result['crawlers']]
     if args.rate is None: RATE=adaptive_rate(result)
