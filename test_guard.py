@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import os, pathlib, tempfile, time, subprocess, socket, unittest, io
+import os, pathlib, tempfile, time, subprocess, socket, unittest, io, shutil, pwd
 from unittest.mock import patch
 BASE=pathlib.Path(__file__).resolve().parent
 scope={'__name__':'fixture'}
@@ -12,7 +12,7 @@ def line(ip, ua=UA,path='/viewforum.php?token=hidden',status='200',stamp=STAMP):
     return '%s - - [%s] "GET %s HTTP/1.1" %s 100 "-" "%s"'%(ip,stamp,path,status,ua)
 class Tests(unittest.TestCase):
     def setUp(self):
-        scope.update(BACKEND='nginx',POLICY='block',RATE=5,ALLOW=[],TTL=0,EXTRA_INCLUDE=None,EXTRA_LOG=None,VERIFY_DNS=False)
+        scope.update(BACKEND='nginx',POLICY='block',RATE=5,ALLOW=[],TTL=0,EXTRA_INCLUDE=None,EXTRA_LOG=None,VERIFY_DNS=False,CF_CHECK=False,EXTERNAL_EXPIRY=False)
     def test_detect(self):
         rows=[line('192.0.2.%d'%i) for i in range(1,151)]+[line('198.51.100.1','Googlebot')]
         a=scope['analyze'](rows,NOW); self.assertEqual(a['total'],151); self.assertEqual(len(a['selected']),1); self.assertEqual(a['selected'][0]['ips'],150); self.assertEqual(a['selected'][0]['route'],'/viewforum.php'); self.assertNotIn('hidden',str(a))
@@ -146,4 +146,38 @@ IncludeOptional /etc/apache2/guard/example.test/*.conf
             h,targets,files=scope['apache_plan']('example.test',[{'ua':UA}],['DotBot'])
             self.assertEqual(targets,[('/etc/apache2/guard/example.test/server_guard.conf',('127.0.0.1',80))])
             self.assertIn(b'RewriteRule ^ - [F,L]',files[0][1])
+    def test_multi_nginx_vhost(self):
+        dump='# configuration file /etc/nginx/site.conf:\nserver { listen 80; server_name other.test; include /etc/nginx/site.d/other.test/*.conf; }\nserver { listen 80; server_name example.test www.example.test; include /etc/nginx/site.d/example.test/*.conf; location / { return 200; } }\n'
+        self.assertEqual(scope['target_includes'](dump,'example.test'),[('/etc/nginx/site.d/example.test/server_guard.conf',('127.0.0.1',80))])
+        with self.assertRaises(scope['GuardError']):
+            scope['target_includes'](dump.replace('/etc/nginx/site.d/other.test/*.conf','/etc/nginx/site.d/*/*.conf'),'example.test')
+    def test_ttl_requires_worker(self):
+        with patch.dict(scope,{'TTL':60,'EXTERNAL_EXPIRY':False,'required':lambda *a:scope['fail']('timer inactive'),'atomic_new':lambda *a:self.fail('write without expiry worker')}):
+            with self.assertRaisesRegex(scope['GuardError'],'timer inactive'):
+                scope['preflight']('example.test',[],[])
+    def test_apache_isolated(self):
+        bin=shutil.which('apache2') or shutil.which('httpd')
+        dirs=[pathlib.Path('/usr/lib/apache2/modules'),pathlib.Path('/usr/lib64/httpd/modules')]
+        mods=next((x for x in dirs if all((x/('mod_'+m+'.so')).exists() for m in ['mpm_event','authz_core','rewrite'])),None)
+        if not bin or not mods or os.geteuid()!=0: self.skipTest('Apache modules/root unavailable')
+        user='www-data' if bin.endswith('apache2') else 'apache'; pwd.getpwnam(user)
+        doc='<VirtualHost *:80>\nServerName example.test\nIncludeOptional /etc/apache2/guard/example.test/*.conf\n</VirtualHost>\n'
+        with patch.dict(scope,{'POLICY':'block','apache_snapshot':lambda:('apache2','apache2ctl',[('/etc/apache2/site.conf',doc)]),'command':lambda *a:(3,'','')}):
+            _,_,files=scope['apache_plan']('example.test',[{'ua':UA}],['DotBot'])
+        with tempfile.TemporaryDirectory() as td:
+            p=pathlib.Path(td); p.chmod(0o755); (p/'www').mkdir(); (p/'www'/'viewforum.php').write_text('ok'); (p/'www'/'image.jpg').write_text('static')
+            (p/'snippet.conf').write_bytes(files[0][1])
+            sock=socket.socket(); sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]; sock.close()
+            conf='ServerRoot "'+td+'"\nServerName example.test\nListen 127.0.0.1:'+str(port)+'\nPidFile "'+td+'/httpd.pid"\nErrorLog "'+td+'/error.log"\nUser '+user+'\nGroup '+user+'\n'
+            for m in ['mpm_event','authz_core','rewrite']: conf+='LoadModule '+m+'_module '+str(mods/('mod_'+m+'.so'))+'\n'
+            conf+='DocumentRoot "'+td+'/www"\n<Directory "'+td+'/www">\nRequire all granted\n</Directory>\n<VirtualHost 127.0.0.1:'+str(port)+'>\nServerName example.test\nInclude "'+td+'/snippet.conf"\n</VirtualHost>\n'
+            (p/'apache.conf').write_text(conf)
+            args=[bin,'-f',str(p/'apache.conf')]
+            subprocess.check_call(args+['-t']); proc=subprocess.Popen(args+['-DFOREGROUND'])
+            try:
+                time.sleep(.4)
+                def req(ua,path): return subprocess.check_output(['curl','-q','--noproxy','*','-s','-o','/dev/null','-w','%{http_code}','-A',ua,'http://127.0.0.1:%d%s'%(port,path)]).decode()
+                self.assertEqual(req(UA,'/viewforum.php'),'403'); self.assertEqual(req(UA,'/image.jpg'),'200')
+                self.assertEqual(req('DotBot','/viewforum.php'),'403'); self.assertEqual(req('Googlebot','/viewforum.php'),'200'); self.assertEqual(req('Mozilla/5.0','/viewforum.php'),'200')
+            finally: proc.terminate(); proc.wait(timeout=5)
 if __name__=='__main__': unittest.main(verbosity=2)
