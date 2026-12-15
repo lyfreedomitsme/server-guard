@@ -11,6 +11,7 @@ from __future__ import print_function
 import argparse, calendar, collections, datetime, errno, fcntl, glob, hashlib
 import json, os, re, stat, subprocess, sys, tempfile, time, socket, fnmatch
 VERSION = '0.8.0'
+BACKEND = 'nginx'
 POLICY = 'block'
 RATE = 5
 ALLOW = []
@@ -278,6 +279,101 @@ def rollback_files(files):
             if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or read_bytes(p)!=data: fail('Changed file, refusing to remove: '+p)
             os.unlink(p)
 
+
+def apache_runtime():
+    for svc,ctl in [('apache2','apache2ctl'),('httpd','apachectl')]:
+        try:
+            rc,_,_=command(['systemctl','is-active',svc])
+            if rc==0: return svc,ctl
+        except GuardError: continue
+    fail('No active supported Apache systemd service')
+
+def apache_snapshot():
+    svc,ctl=apache_runtime()
+    required([ctl,'-t'])
+    modules=required([ctl,'-M'])
+    if 'rewrite_module' not in modules: fail('Apache mod_rewrite is not loaded')
+    raw=required([ctl,'-t','-D','DUMP_INCLUDES'])
+    paths=re.findall(r'(?m)^\s*\((?:\*|[0-9]+)\)\s+(/[^\n]+)$',raw)
+    # apachectl often writes dump to stderr; command() preserves both streams.
+    if not paths:
+        rc,out,err=command([ctl,'-t','-D','DUMP_INCLUDES'])
+        if rc: fail('Apache include dump failed')
+        paths=re.findall(r'(?m)^\s*\((?:\*|[0-9]+)\)\s+(/[^\n]+)$',out+'\n'+err)
+    if not paths or len(paths)>200: fail('Apache include inventory missing or too large')
+    docs=[]; size=0
+    for p in paths:
+        p=p.strip()
+        st=os.stat(p)
+        if not stat.S_ISREG(st.st_mode) or st.st_size>2*1024*1024: fail('Unsupported Apache configuration file')
+        size+=st.st_size
+        if size>8*1024*1024: fail('Apache configuration exceeds inspection budget')
+        docs.append((p,decode(read_bytes(p))))
+    return svc,ctl,docs
+
+def apache_plan(domain,profiles,crawlers):
+    if POLICY!='block' or ALLOW: fail('Apache adapter supports explicit --policy block without IP allowlist only')
+    try:
+        rc,_,_=command(['systemctl','is-active','nginx'])
+        if rc==0: fail('Nginx is active; use the frontend instead of Apache')
+    except GuardError as e:
+        if 'frontend' in str(e): raise
+    svc,ctl,docs=apache_snapshot()
+    targets=[]; all_patterns=[]
+    for p,body in docs:
+        all_patterns.extend(re.findall(r'(?im)^\s*Include(?:Optional)?\s+["\']?([^"\'\s]+)',body))
+        for m in re.finditer(r'(?ims)^\s*<VirtualHost\s+([^>\n]+)>\s*\n(.*?)^\s*</VirtualHost\s*>',body):
+            addr,block=m.groups()
+            names=re.findall(r'(?im)^\s*ServerName\s+([^#\s]+)',block)
+            if domain not in names: continue
+            aliases=[]
+            for value in re.findall(r'(?im)^\s*ServerAlias\s+([^#\n]+)',block): aliases.extend(value.split())
+            if names!=[domain] or not set(aliases).issubset({domain,'www.'+domain}): fail('Shared Apache vhost')
+            # Reject nested sections around the include; no .htaccess writes.
+            depth=0; candidates=[]
+            for line in block.splitlines():
+                line=line.strip()
+                if not line or line.startswith('#'): continue
+                if line.startswith('</'): depth-=1; continue
+                if line.startswith('<'): depth+=1; continue
+                if depth!=0: continue
+                match=re.match(r'(?i)^IncludeOptional\s+["\']?(/[^"\'\s]+/[*]\.conf)["\']?\s*$',line)
+                if match:
+                    pattern=match.group(1)
+                    if pattern==EXTRA_INCLUDE or (not EXTRA_INCLUDE and domain in pattern.split('/')): candidates.append(pattern)
+            if len(candidates)!=1: fail('Apache requires a unique dedicated IncludeOptional /absolute/site/*.conf inside each vhost')
+            pattern=candidates[0]; dest=pattern[:-6]+'server_guard.conf'
+            listeners=[]
+            for value in addr.split():
+                match=re.match(r'^(?:(\d{1,3}(?:\.\d{1,3}){3}|\*):)(80|443)$',value)
+                if match:
+                    ip,port=match.groups(); listeners.append((ip if ip not in ('*','0.0.0.0') else '127.0.0.1',int(port)))
+            if len(listeners)!=1: fail('Apache adapter requires one explicit IPv4 HTTP(S) listener per vhost')
+            targets.append((dest,listeners[0],pattern))
+    if not targets: fail('No supported Apache vhost with dedicated include')
+    for dest,_,pattern in targets:
+        if all_patterns.count(pattern)!=1 or any(x!=pattern and fnmatch.fnmatchcase(dest,x) for x in all_patterns): fail('Shared or overlapping Apache include')
+    if len(set(p for p,_,_ in targets))!=len(targets): fail('Duplicate Apache snippet')
+    rows=['# Managed by Server Guard '+VERSION,'RewriteEngine On']
+    for g in profiles:
+        rows+=['RewriteCond %{HTTP_USER_AGENT} "^'+safe_regex(g['ua'])+'$"','RewriteCond %{REQUEST_URI} "[.]php(/|$)" [NC]','RewriteRule ^ - [F,L]']
+    if crawlers:
+        if not set(crawlers).issubset(set(KNOWN_CRAWLERS)): fail('Unknown crawler')
+        rows+=['RewriteCond %{HTTP_USER_AGENT} !(Googlebot|Yandex|Bingbot|DuckDuckBot) [NC]','RewriteCond %{HTTP_USER_AGENT} "(?<![A-Za-z0-9_-])('+'|'.join(crawlers)+')(?![A-Za-z0-9_-])" [NC]','RewriteRule ^ - [F,L]']
+    files=[(p,('\n'.join(rows)+'\n').encode('ascii')) for p,_,_ in targets]
+    snapshot=digest(json.dumps(docs).encode('utf-8'))
+    return snapshot,[(p,l) for p,l,_ in targets],files
+
+def backend_test(backend):
+    if backend=='apache':
+        svc,ctl=apache_runtime(); required([ctl,'-t']); return svc
+    if backend!='nginx': fail('Unknown stored backend')
+    required(['nginx','-t']); return 'nginx'
+
+def backend_reload(backend):
+    svc=backend_test(backend)
+    required(['systemctl','reload',svc])
+
 def rollback(domain):
     path=manifest(domain)
     if not os.path.isfile(path): fail('No managed state for '+domain)
@@ -285,6 +381,8 @@ def rollback(domain):
     if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_mode & 0o077: fail('Unsafe manifest')
     data=json.loads(decode(read_bytes(path)))
     if data.get('domain')!=domain: fail('Manifest domain mismatch')
+    backend=data.get('backend','nginx')
+    if backend not in ('nginx','apache'): fail('Invalid manifest backend')
     files=[(p,body.encode('ascii')) for p,body in data['files']]
     # Preflight all managed files before removing any.
     for p,body in files:
@@ -294,7 +392,7 @@ def rollback(domain):
             if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or read_bytes(p)!=body: fail('Changed file: '+p)
     existing=[(p,body) for p,body in files if os.path.exists(p)]
     try:
-        rollback_files(files); required(['nginx','-t']); required(['systemctl','reload','nginx'])
+        rollback_files(files); backend_reload(backend)
     except Exception:
         for p,body in existing:
             if not os.path.lexists(p): atomic_new(p,body)
@@ -302,6 +400,13 @@ def rollback(domain):
     os.unlink(path); print('ROLLED BACK',domain)
 
 def preflight(domain,profiles,crawlers):
+    if BACKEND=='apache':
+        plan=apache_plan(domain,profiles,crawlers)
+        for p,_ in plan[2]:
+            trusted_dir(os.path.dirname(p))
+            if os.path.lexists(p): fail('Already exists: '+p)
+        if os.path.lexists(manifest(domain)): fail('Existing transaction; rollback first')
+        return plan
     required(['systemctl','is-active','nginx'])
     dump=nginx_dump()
     if POLICY=='rate' and re.search(r'(?m)(?:^|[;{}])\s*limit_req(?:\s|_status\s|_dry_run\s)',dump):
@@ -340,7 +445,7 @@ def show_plan(result,crawlers,plan):
             print('CREATE (no overwrite):',path); print(decode(body).rstrip())
         print('Origin probes:',', '.join('%s:%d'%listener for _,listener in targets))
     print('State file:',manifest(result['domain']))
-    print('Actions after approval: verify configuration again, create managed files, nginx -t, reload nginx, probe responses, compare CPU, rollback on failed checks.')
+    print('Actions after approval: verify configuration again, create managed files, test and reload '+BACKEND+', probe responses, compare CPU, rollback on failed checks.')
     print('POLICY:',POLICY,'shared matched-profile rate='+str(RATE)+'r/s' if POLICY=='rate' else 'HTTP 403','allowlist='+','.join(ALLOW),'ttl='+str(TTL)+'s')
     if TTL: print('Expiry requires an active Server Guard timer or a running --monitor --expire process; rules remain until cleanup actually runs.')
     print('Scope: one vhost; browser signatures only on PHP routes; selected named crawlers on that vhost. Rollback: --rollback '+result['domain'])
@@ -370,14 +475,20 @@ def apply(domain,profiles,crawlers,expected=None):
         print('BEFORE',listener,before[listener])
     before_cpu=cpu()
     path=manifest(domain)
-    atomic_new(path,json.dumps({'domain':domain,'expires_at':int(time.time())+TTL if TTL else 0,'files':[(p,decode(body)) for p,body in files]}).encode('ascii'),0o600)
+    atomic_new(path,json.dumps({'domain':domain,'expires_at':int(time.time())+TTL if TTL else 0,'backend':BACKEND,'files':[(p,decode(body)) for p,body in files]}).encode('ascii'),0o600)
     created=[]; reload_attempted=False
     try:
         for p,body in files:
             atomic_new(p,body); created.append((p,body))
-        dump=nginx_dump(); loaded=set(p for p,_ in sections(dump))
-        if not all(p in loaded for p,_ in files): fail('Generated include not loaded by nginx')
-        reload_attempted=True; required(['systemctl','reload','nginx']); time.sleep(1)
+        if BACKEND=='apache':
+            _,_,docs=apache_snapshot(); loaded=set(p for p,_ in docs)
+        else:
+            dump=nginx_dump(); loaded=set(p for p,_ in sections(dump))
+        if not all(p in loaded for p,_ in files): fail('Generated include not loaded by selected web server')
+        reload_attempted=True
+        if BACKEND=='apache': backend_reload(BACKEND)
+        else: required(['systemctl','reload','nginx'])
+        time.sleep(1)
         for _,listener in targets:
             if profiles and POLICY=='block' and not ALLOW:
                 test=http_probe(domain,listener,profiles[0]['ua'],profiles[0]['route']); print('BLOCK TEST',listener,test)
@@ -391,7 +502,7 @@ def apply(domain,profiles,crawlers,expected=None):
     except (Exception, KeyboardInterrupt):
         rollback_files(created)
         if reload_attempted:
-            required(['nginx','-t']); required(['systemctl','reload','nginx'])
+            backend_reload(BACKEND)
         os.unlink(path); print('Changes rolled back.',file=sys.stderr); raise
     print('APPLIED',domain,'profiles='+str(len(profiles)),'crawler_filter='+','.join(crawlers)); after_cpu=cpu()
     if before_cpu is not None and after_cpu is not None:
@@ -492,12 +603,12 @@ def print_platform():
     print('NGINX unavailable or configuration unreadable; report-only for Apache/other stacks.')
 
 def integration_hint():
-    print('Apache/other panels: analysis only unless a unique server-scope Nginx include is explicitly supplied.')
+    print('For Apache-only servers use --backend apache --policy block --domain DOMAIN and a dedicated IncludeOptional SITE/*.conf; unknown layouts are report-only.')
     print('Apache mod_ratelimit controls bandwidth, not request frequency.')
     print('Cloudflare: rules use UA/PHP matching, not CF-Connecting-IP. No real_ip trust settings are modified.')
 
 def main():
-    global POLICY,RATE,ALLOW,TTL,EXTRA_INCLUDE,EXTRA_LOG,VERIFY_DNS
+    global BACKEND,POLICY,RATE,ALLOW,TTL,EXTRA_INCLUDE,EXTRA_LOG,VERIFY_DNS
     parser=argparse.ArgumentParser(description='Server Guard '+VERSION+' — bounded local HTTP flood mitigation')
     parser.add_argument('--version',action='version',version=VERSION)
     parser.add_argument('--domain',help='Limit inspection to one exact vhost')
@@ -509,6 +620,7 @@ def main():
     parser.add_argument('--expire',action='store_true',help='Allow monitor to remove expired rules')
     parser.add_argument('--interval',type=int,default=60)
     parser.add_argument('--ttl',type=int,default=0,help='Lifetime seconds; requires cleanup timer or monitor')
+    parser.add_argument('--backend',choices=['nginx','apache'],default='nginx')
     parser.add_argument('--policy',choices=['rate','block'],default='rate')
     parser.add_argument('--rate',type=int,help='Shared matched-profile requests per second (1-100)')
     parser.add_argument('--allow',action='append',default=[],help='Explicit IP/CIDR exemption (repeatable)')
@@ -516,7 +628,7 @@ def main():
     parser.add_argument('--include',help='Exact absolute existing unique server-level wildcard include')
     parser.add_argument('--log',help='Explicit access-log path, requires --domain')
     args=parser.parse_args()
-    POLICY=args.policy; RATE=args.rate or 5; ALLOW=args.allow; TTL=args.ttl; EXTRA_INCLUDE=args.include; EXTRA_LOG=args.log; VERIFY_DNS=args.verify_search
+    BACKEND=args.backend; POLICY=args.policy; RATE=args.rate or 5; ALLOW=args.allow; TTL=args.ttl; EXTRA_INCLUDE=args.include; EXTRA_LOG=args.log; VERIFY_DNS=args.verify_search
     if args.rate is not None and not 1<=args.rate<=100: parser.error('Rate must be 1-100')
     if args.rate is not None and POLICY!='rate': parser.error('--rate requires --policy rate')
     if not 30<=args.interval<=3600 or not 0<=TTL<=604800: parser.error('Invalid interval/TTL')
