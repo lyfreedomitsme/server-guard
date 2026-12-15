@@ -1,0 +1,24 @@
+test_detect (__main__.Tests.test_detect) ... ok
+test_named_crawler (__main__.Tests.test_named_crawler) ... ok
+test_nginx (__main__.Tests.test_nginx) ... nginx: the configuration file /tmp/tmpzp3uf00m/nginx.conf syntax is ok
+nginx: configuration file /tmp/tmpzp3uf00m/nginx.conf test is successful
+ok
+test_no_false_simple (__main__.Tests.test_no_false_simple) ... ok
+test_six_profiles (__main__.Tests.test_six_profiles) ... ok
+test_timezone (__main__.Tests.test_timezone) ... ok
+test_transaction_rollback (__main__.Tests.test_transaction_rollback) ... Changes rolled back.
+ok
+test_vhost (__main__.Tests.test_vhost) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.322s
+
+OK
+BEFORE ('127.0.0.1', 80) 200 0.1
+BLOCK TEST ('127.0.0.1', 80) 200 0.1
+BEFORE ('127.0.0.1', 80) 200 0.1
+BLOCK TEST ('127.0.0.1', 80) 403 0.01
+AFTER ('127.0.0.1', 80) 200 0.1
+APPLIED example.test profiles=1 crawler_filter=
+Persistent rules; review after incident and remove with --rollback example.test
+ROLLED BACK example.test
