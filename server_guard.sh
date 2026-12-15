@@ -19,6 +19,8 @@ TTL = 0
 EXTRA_INCLUDE = None
 EXTRA_LOG = None
 VERIFY_DNS = False
+CF_CHECK = False
+EXTERNAL_EXPIRY = False
 SEARCH_LIMIT = 12
 STATE = '/var/lib/server-guard'
 GLOBAL = '/etc/nginx/conf.d'
@@ -194,7 +196,7 @@ def target_includes(dump,domain):
         if len(names)!=1 or len(re.findall(r'^\s*server\s*\{',body,re.M))!=1 or not set(names[0].split()).issubset({domain,'www.'+domain}):
             fail('Shared or ambiguous vhost; manual integration required: '+file)
         patterns=re.findall(r'^\s*include\s+([^;\s]+);',body,re.M)
-        matches=[p for p in patterns if (p.endswith('*') and allowed.match(p)) or (EXTRA_INCLUDE and p==EXTRA_INCLUDE)]
+        matches=[p for p in patterns if (p.endswith('*') and allowed.match(p)) or (EXTRA_INCLUDE and p==EXTRA_INCLUDE) or (not EXTRA_INCLUDE and p.endswith('/*.conf') and domain in p.split('/'))]
         if len(matches)!=1: fail('No unique supported vhost include: '+file)
         pattern=matches[0]
         # Ensure the same include isn't used by other config blocks.
@@ -236,11 +238,15 @@ def config_files(domain, profiles, targets, crawlers=()):
     if crawlers:
         rows+=['map "$'+tag+'_allow:$'+tag+'_crawler" $'+tag+'_named {','    default 0;','    "0:1" 1;','}']
     if POLICY=='rate':
-        rows+=['map $'+tag+'_deny $'+tag+'_key {','    default "";','    1 flood;','}', 'limit_req_zone $'+tag+'_key zone='+tag+'_zone:1m rate='+str(RATE)+'r/s;']
+        if crawlers:
+            rows+=['map "$'+tag+'_deny:$'+tag+'_named" $'+tag+'_key {','    default "";','    "1:0" flood;','    "0:1" flood;','    "1:1" flood;','}']
+        else:
+            rows+=['map $'+tag+'_deny $'+tag+'_key {','    default "";','    1 flood;','}']
+        rows+=['limit_req_zone $'+tag+'_key zone='+tag+'_zone:1m rate='+str(RATE)+'r/s;']
         snippet=['# Managed by Server Guard '+VERSION,'limit_req zone='+tag+'_zone burst='+str(max(2,RATE*2))+' nodelay;','limit_req_status 429;']
     else:
         snippet=['# Managed by Server Guard '+VERSION,'if ($'+tag+'_deny = 1) { return 403; }']
-    if crawlers: snippet.append('if ($'+tag+'_named = 1) { return 403; }')
+    if crawlers and POLICY=='block': snippet.append('if ($'+tag+'_named = 1) { return 403; }')
     files=[(global_path, ('\n'.join(rows)+'\n').encode('ascii'))]
     files.extend((p,('\n'.join(snippet)+'\n').encode('ascii')) for p,_ in targets)
     return files
@@ -396,10 +402,16 @@ def rollback(domain):
     except Exception:
         for p,body in existing:
             if not os.path.lexists(p): atomic_new(p,body)
+        try: backend_reload(backend)
+        except (GuardError,OSError): print('WARNING: reload after restore failed; inspect manually.',file=sys.stderr)
         print('Rollback failed; original managed files restored where possible.',file=sys.stderr); raise
     os.unlink(path); print('ROLLED BACK',domain)
 
 def preflight(domain,profiles,crawlers):
+    if TTL and not EXTERNAL_EXPIRY:
+        required(['systemctl','is-active','server-guard-expire.timer'])
+        version=required(['/bin/bash','/usr/local/lib/server-guard/server_guard.sh','--version']).strip()
+        if version!=VERSION: fail('Installed expiry worker version differs; update it first or explicitly use --external-expiry')
     if BACKEND=='apache':
         plan=apache_plan(domain,profiles,crawlers)
         for p,_ in plan[2]:
@@ -447,7 +459,7 @@ def show_plan(result,crawlers,plan):
     print('State file:',manifest(result['domain']))
     print('Actions after approval: verify configuration again, create managed files, test and reload '+BACKEND+', probe responses, compare CPU, rollback on failed checks.')
     print('POLICY:',POLICY,'shared matched-profile rate='+str(RATE)+'r/s' if POLICY=='rate' else 'HTTP 403','allowlist='+','.join(ALLOW),'ttl='+str(TTL)+'s')
-    if TTL: print('Expiry requires an active Server Guard timer or a running --monitor --expire process; rules remain until cleanup actually runs.')
+    if TTL: print('Expiry: timer checked before apply; with --external-expiry operator must run --monitor --expire or --expire-only. Rules remain until cleanup succeeds.')
     print('Scope: one vhost; browser signatures only on PHP routes; selected named crawlers on that vhost. Rollback: --rollback '+result['domain'])
     if POLICY=='rate': print('Coverage estimates matched traffic, not rejected traffic; burst allowance and timing affect the result.')
     if ALLOW: print('Allowlist exclusions are not subtracted from sample coverage.')
@@ -474,6 +486,7 @@ def apply(domain,profiles,crawlers,expected=None):
         before[listener]=http_probe(domain,listener,'Mozilla/5.0','/')
         print('BEFORE',listener,before[listener])
     before_cpu=cpu()
+    if preflight(domain,profiles,crawlers)!=plan: fail('Configuration changed during probes; no changes made')
     path=manifest(domain)
     atomic_new(path,json.dumps({'domain':domain,'expires_at':int(time.time())+TTL if TTL else 0,'backend':BACKEND,'files':[(p,decode(body)) for p,body in files]}).encode('ascii'),0o600)
     created=[]; reload_attempted=False
@@ -493,7 +506,7 @@ def apply(domain,profiles,crawlers,expected=None):
             if profiles and POLICY=='block' and not ALLOW:
                 test=http_probe(domain,listener,profiles[0]['ua'],profiles[0]['route']); print('BLOCK TEST',listener,test)
                 if not test.startswith('403 '): fail('Block probe did not return 403')
-            if crawlers and not ALLOW:
+            if crawlers and POLICY=='block' and not ALLOW:
                 test=http_probe(domain,listener,crawlers[0]+'/1.0','/'); print('CRAWLER TEST',listener,test)
                 if not test.startswith('403 '): fail('Crawler probe did not return 403')
             after=http_probe(domain,listener,'Mozilla/5.0','/'); print('AFTER',listener,after)
@@ -559,7 +572,7 @@ def verify_search(provider,ip):
     except (GuardError,OSError): return 'unverified-resolver'
 
 def adaptive_rate(result):
-    peak=sum(g.get('peak',0) for g in result['selected'])
+    peak=sum(g.get('peak',0) for g in result['selected']+result.get('crawlers',[]))
     return max(2,min(20,int((peak+299)//300)))
 
 def expire_managed():
@@ -587,6 +600,20 @@ def monitor(domain,interval,expire):
         if expire: expire_managed()
         sys.stdout.flush(); time.sleep(interval)
 
+def cloudflare_report(trusts):
+    ranges=[]
+    for url in ('https://www.cloudflare.com/ips-v4','https://www.cloudflare.com/ips-v6'):
+        rc,out,_=command(['curl','-q','--proto','=https','--connect-timeout','4','--max-time','10','-fsS',url],12)
+        items=out.split()
+        if rc or not items or not all(valid_network(x) and '/' in x for x in items):
+            print('CLOUDFLARE official range check unavailable; no trust changes.'); return
+        ranges.extend(items)
+    official=set(ranges); configured=set(trusts)
+    print('CLOUDFLARE exact trust entry comparison official=%d configured=%d missing=%d extra=%d'%(len(official),len(configured),len(official-configured),len(configured-official)))
+    print('Missing:',','.join(sorted(official-configured)) or 'none')
+    print('Extra:',','.join(sorted(configured-official)) or 'none')
+    print('Comparison of declared CIDRs only; not proof of effective proxy trust, routing or origin authentication.')
+
 def print_platform():
     panels=[('VestaCP','/usr/local/vesta'),('HestiaCP','/usr/local/hestia'),('ISPmanager','/usr/local/mgr5'),('FastPanel','/usr/local/fastpanel2'),('aaPanel','/www/server/panel')]
     print('PANEL_HINT',','.join(n for n,p in panels if os.path.isdir(p)) or 'none detected')
@@ -597,6 +624,9 @@ def print_platform():
             trusts=re.findall(r'(?im)^\s*set_real_ip_from\s+([^;\s]+)\s*;',dump)
             print('NGINX_PROXY', 'Cloudflare header configured' if any(x.lower()=='cf-connecting-ip' for x in headers) else 'real_ip header present' if headers else 'no explicit real_ip header', 'trusted_entries='+str(len(trusts)), '(not a trust-chain validation)')
             if any(x in ('0.0.0.0/0','::/0') for x in trusts): print('WARNING: all-address proxy trust found; review real_ip settings')
+            if CF_CHECK:
+                try: cloudflare_report(trusts)
+                except GuardError: print('CLOUDFLARE check unavailable')
             print('Guard does not read forwarding headers or rewrite proxy trust.')
             return
     except GuardError: pass
@@ -608,7 +638,7 @@ def integration_hint():
     print('Cloudflare: rules use UA/PHP matching, not CF-Connecting-IP. No real_ip trust settings are modified.')
 
 def main():
-    global BACKEND,POLICY,RATE,ALLOW,TTL,EXTRA_INCLUDE,EXTRA_LOG,VERIFY_DNS
+    global BACKEND,POLICY,RATE,ALLOW,TTL,EXTRA_INCLUDE,EXTRA_LOG,VERIFY_DNS,CF_CHECK,EXTERNAL_EXPIRY
     parser=argparse.ArgumentParser(description='Server Guard '+VERSION+' — bounded local HTTP flood mitigation')
     parser.add_argument('--version',action='version',version=VERSION)
     parser.add_argument('--domain',help='Limit inspection to one exact vhost')
@@ -619,7 +649,9 @@ def main():
     mode.add_argument('--expire-only',action='store_true',help='Remove expired managed rules')
     parser.add_argument('--expire',action='store_true',help='Allow monitor to remove expired rules')
     parser.add_argument('--interval',type=int,default=60)
-    parser.add_argument('--ttl',type=int,default=0,help='Lifetime seconds; requires cleanup timer or monitor')
+    parser.add_argument('--ttl',type=int,default=0,help='Lifetime seconds; requires active expiry timer or --external-expiry')
+    parser.add_argument('--external-expiry',action='store_true',help='Explicitly take responsibility for an external expiry worker')
+    parser.add_argument('--cloudflare-check',action='store_true',help='Compare configured real_ip trust entries with official Cloudflare ranges (read-only HTTPS)')
     parser.add_argument('--backend',choices=['nginx','apache'],default='nginx')
     parser.add_argument('--policy',choices=['rate','block'],default='rate')
     parser.add_argument('--rate',type=int,help='Shared matched-profile requests per second (1-100)')
@@ -628,7 +660,7 @@ def main():
     parser.add_argument('--include',help='Exact absolute existing unique server-level wildcard include')
     parser.add_argument('--log',help='Explicit access-log path, requires --domain')
     args=parser.parse_args()
-    BACKEND=args.backend; POLICY=args.policy; RATE=args.rate or 5; ALLOW=args.allow; TTL=args.ttl; EXTRA_INCLUDE=args.include; EXTRA_LOG=args.log; VERIFY_DNS=args.verify_search
+    BACKEND=args.backend; POLICY=args.policy; RATE=args.rate or 5; ALLOW=args.allow; TTL=args.ttl; EXTRA_INCLUDE=args.include; EXTRA_LOG=args.log; VERIFY_DNS=args.verify_search; CF_CHECK=args.cloudflare_check; EXTERNAL_EXPIRY=args.external_expiry
     if args.rate is not None and not 1<=args.rate<=100: parser.error('Rate must be 1-100')
     if args.rate is not None and POLICY!='rate': parser.error('--rate requires --policy rate')
     if not 30<=args.interval<=3600 or not 0<=TTL<=604800: parser.error('Invalid interval/TTL')
@@ -636,6 +668,7 @@ def main():
     if args.log and (not args.domain or not os.path.isabs(args.log)): parser.error('--log requires an absolute path and --domain')
     if EXTRA_INCLUDE and (not args.domain or not re.match(r'^/[A-Za-z0-9_./-]+(?:\*|\*\.conf)$',EXTRA_INCLUDE) or '/..' in EXTRA_INCLUDE or EXTRA_INCLUDE.endswith('/*')): parser.error('Invalid explicit include; --domain required')
     if args.expire and not args.monitor: parser.error('--expire requires --monitor')
+    if args.external_expiry and not TTL: parser.error('--external-expiry requires --ttl')
     if (args.expire or args.expire_only) and os.geteuid()!=0: fail('Expiry requires root')
     domain=(args.domain or '').lower()
     if args.domain and not valid_domain(domain): parser.error('Invalid domain')
