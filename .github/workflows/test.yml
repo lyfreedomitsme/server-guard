@@ -1,0 +1,26 @@
+name: Server Guard regression
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  ubuntu:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y nginx apache2 curl
+      - run: bash -n server_guard.sh
+      - run: bash server_guard.sh --version
+      - run: sudo python3 test_guard.py
+  legacy:
+    runs-on: ubuntu-24.04
+    container: quay.io/centos/centos:stream9
+    steps:
+      - uses: actions/checkout@v4
+      - run: dnf -y install python3 nginx httpd curl
+      - run: bash -n server_guard.sh
+      - run: bash server_guard.sh --version
+      - run: python3 test_guard.py
