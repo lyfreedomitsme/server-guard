@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Server Guard 0.1.0 — Linux / Bash 4.2+ / Python 2.7 or 3
+# Server Guard 0.2.0 — Linux / Bash 4.2+ / Python 2.7 or 3
 set -o pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 if command -v python3 >/dev/null 2>&1; then PY=python3
@@ -10,7 +10,7 @@ exec "$PY" - "$@" <<'PY'
 from __future__ import print_function
 import argparse, calendar, collections, datetime, errno, fcntl, glob, hashlib
 import json, os, re, stat, subprocess, sys, tempfile, time
-VERSION = '0.1.0'
+VERSION = '0.2.0'
 STATE = '/var/lib/server-guard'
 GLOBAL = '/etc/nginx/conf.d'
 MAX_FILES, MAX_BYTES, MAX_LINES, WINDOW = 12, 4*1024*1024, 10000, 300
@@ -97,7 +97,7 @@ def analyze(lines, now):
     for name,g in named.items():
         peak=max(g['minutes'].values()) if g['minutes'] else 0
         if g['n']>=120 and g['dyn']*2>=g['n'] and peak>=60 and g['n']*10>=total:
-            crawlers.append({'name':name,'requests':g['n'],'peak':peak})
+            crawlers.append({'name':name,'requests':g['n'],'dynamic':g['dyn'],'peak':peak})
     crawlers.sort(key=lambda g:(-g['requests'],g['name']))
     return {'total':total,'dynamic':dynamic,'rejected':rejected,'codes':dict(codes),'selected':selected[:12],'crawlers':crawlers}
 
@@ -221,7 +221,11 @@ def cpu():
         with open('/proc/stat') as f: a=list(map(int,f.readline().split()[1:9]))
         return a
     a=counters(); time.sleep(1); b=counters(); dif=[y-x for x,y in zip(a,b)]; total=sum(dif)
-    if total>0: print('CPU busy=%.1f%% iowait=%.1f%% steal=%.1f%% load=%s'%(100.0*sum(dif[i] for i in (0,1,2,5,6))/total,100.0*dif[4]/total,100.0*dif[7]/total,open('/proc/loadavg').read().strip()))
+    if total<=0: return None
+    busy=100.0*sum(dif[i] for i in (0,1,2,5,6))/total
+    with open('/proc/loadavg') as f: load=f.read().strip()
+    print('CPU busy=%.1f%% iowait=%.1f%% steal=%.1f%% load=%s'%(busy,100.0*dif[4]/total,100.0*dif[7]/total,load))
+    return busy
 
 def state_setup():
     trusted_dir('/var/lib')
@@ -264,7 +268,7 @@ def rollback(domain):
         print('Rollback failed; original managed files restored where possible.',file=sys.stderr); raise
     os.unlink(path); print('ROLLED BACK',domain)
 
-def apply(domain,profiles,crawlers):
+def preflight(domain,profiles,crawlers):
     required(['systemctl','is-active','nginx'])
     dump=nginx_dump(); targets=target_includes(dump,domain); files=config_files(domain,profiles,targets,crawlers)
     for p,_ in files:
@@ -272,11 +276,58 @@ def apply(domain,profiles,crawlers):
         if os.path.lexists(p): fail('Already exists: '+p+'; use --rollback first if managed')
     path=manifest(domain)
     if os.path.lexists(path): fail('Existing transaction: '+path+'; use --rollback first')
+    return (digest(dump.encode('utf-8')),targets,files)
+
+def estimate(result,crawlers):
+    total=result.get('total',0); dynamic=result.get('dynamic',0)
+    profiles=sum(g['dynamic'] for g in result['selected'])
+    named=[g for g in result['crawlers'] if g['name'] in crawlers]
+    matched=profiles+sum(g['requests'] for g in named)
+    matched_dynamic=profiles+sum(g['dynamic'] for g in named)
+    return (matched,total,matched_dynamic,dynamic)
+
+def show_plan(result,crawlers,plan):
+    print('\n=== PROPOSED CHANGES (nothing applied yet) ===')
+    print('TARGET',result['domain'],'profiles='+str(len(result['selected'])),'crawlers='+','.join(crawlers))
+    print('Source log:',result.get('log','none; explicitly requested crawler policy'))
+    matched,total,matched_dynamic,dynamic=estimate(result,crawlers)
+    if total: print('ESTIMATE sampled requests matching proposed protection: at least %d/%d (%.1f%%)'%(matched,total,100.0*matched/total))
+    else: print('ESTIMATE no traffic sample available')
+    if dynamic: print('ESTIMATE sampled dynamic PHP requests matching protection: at least %d/%d (%.1f%%)'%(matched_dynamic,dynamic,100.0*matched_dynamic/dynamic))
+    print('This is sample coverage, not a CPU or latency forecast. Actual backend savings depend on traffic and request cost.')
+    print('Current server load (short snapshot):'); cpu()
+    if plan is not None:
+        _,targets,files=plan
+        for path,body in files:
+            print('CREATE (no overwrite):',path); print(decode(body).rstrip())
+        print('Origin probes:',', '.join('%s:%d'%listener for _,listener in targets))
+    print('State file:',manifest(result['domain']))
+    print('Actions after approval: verify configuration again, create managed files, nginx -t, reload nginx, probe responses, compare CPU, rollback on failed checks.')
+    print('Scope: one vhost; browser signatures only on PHP routes; selected named crawlers on that vhost. Rules persist until --rollback '+result['domain'])
+    print('Risk: User-Agent can be spoofed; legitimate visitors may match. No firewall, SSH, SWAP, DNS or database configuration changes.')
+
+def confirm():
+    # Python source arrives via stdin in the shell heredoc. Never read approval
+    # from stdin (curl pipe or redirected data); use the controlling terminal.
+    try:
+        with open('/dev/tty','r') as tty:
+            print('Apply the proposed changes? [y/N]: ',end='',file=sys.stderr)
+            sys.stderr.flush()
+            return tty.readline().strip().lower() in ('y','yes')
+    except (IOError,OSError,KeyboardInterrupt):
+        print('No interactive confirmation available. No changes.',file=sys.stderr)
+        return False
+
+def apply(domain,profiles,crawlers,expected=None):
+    plan=preflight(domain,profiles,crawlers)
+    if expected is not None and plan!=expected: fail('Configuration changed after preview; run Server Guard again')
+    _,targets,files=plan
     before={}
     for _,listener in targets:
         before[listener]=http_probe(domain,listener,'Mozilla/5.0','/')
         print('BEFORE',listener,before[listener])
-    cpu()
+    before_cpu=cpu()
+    path=manifest(domain)
     atomic_new(path,json.dumps({'domain':domain,'files':[(p,decode(body)) for p,body in files]}).encode('ascii'),0o600)
     created=[]; reload_attempted=False
     try:
@@ -300,32 +351,43 @@ def apply(domain,profiles,crawlers):
         if reload_attempted:
             required(['nginx','-t']); required(['systemctl','reload','nginx'])
         os.unlink(path); print('Changes rolled back.',file=sys.stderr); raise
-    print('APPLIED',domain,'profiles='+str(len(profiles)),'crawler_filter='+','.join(crawlers)); cpu()
+    print('APPLIED',domain,'profiles='+str(len(profiles)),'crawler_filter='+','.join(crawlers)); after_cpu=cpu()
+    if before_cpu is not None and after_cpu is not None:
+        print('MEASURED CPU before=%.1f%% after=%.1f%% change=%+.1f percentage points (short snapshots, not proof of causation)'%(before_cpu,after_cpu,after_cpu-before_cpu))
     print('Persistent rules; review after incident and remove with --rollback '+domain)
 
 def main():
     parser=argparse.ArgumentParser(description='Server Guard '+VERSION+' — bounded local HTTP flood mitigation')
     parser.add_argument('--version',action='version',version=VERSION)
     parser.add_argument('--domain',help='Limit inspection to one exact vhost')
-    mode=parser.add_mutually_exclusive_group(); mode.add_argument('--apply',action='store_true',help='Apply protection to strongest detected vhost'); mode.add_argument('--rollback',metavar='DOMAIN',help='Remove only managed rules for domain')
+    mode=parser.add_mutually_exclusive_group(); mode.add_argument('--apply',action='store_true',help='Preview and ask before applying'); mode.add_argument('--dry-run',action='store_true',help='Report and preview only, never ask or apply'); mode.add_argument('--rollback',metavar='DOMAIN',help='Remove only managed rules for domain')
+    parser.add_argument('--yes',action='store_true',help='Explicitly approve without a terminal; requires --apply')
     parser.add_argument('--block-crawlers',action='store_true',help='Also block selected named crawlers; requires --domain and --apply')
     args=parser.parse_args()
     domain=(args.domain or '').lower()
     if args.domain and not valid_domain(domain): parser.error('Invalid domain')
+    if args.yes and not args.apply: parser.error('--yes requires --apply')
     if args.rollback and (args.domain or args.block_crawlers or not valid_domain(args.rollback)): parser.error('Invalid rollback arguments')
     if args.block_crawlers and not (domain and args.apply): parser.error('--block-crawlers requires explicit --domain and --apply')
     if (args.apply or args.rollback) and os.geteuid()!=0: fail('Apply/rollback requires root')
-    print('SERVER GUARD',VERSION,'mode='+('rollback' if args.rollback else 'apply' if args.apply else 'plan'))
+    print('SERVER GUARD',VERSION,'mode='+('rollback' if args.rollback else 'dry-run' if args.dry_run else 'auto-approved' if args.yes else 'interactive'))
     if args.rollback:
         lock=state_setup(); rollback(args.rollback.lower()); os.close(lock); return
     candidates=inspect(domain)
     if not candidates and not args.block_crawlers: print('No matching suspicious pattern in the bounded recent sample. No changes.'); return
     result=candidates[0][1] if candidates else {'domain':domain,'selected':[],'crawlers':[]}
     crawlers=KNOWN_CRAWLERS if args.block_crawlers else [g['name'] for g in result['crawlers']]
-    print('TARGET',result['domain'],'profiles='+str(len(result['selected'])),'crawlers='+','.join(crawlers))
-    if not args.apply: print('PLAN ONLY; no configuration changed. Use --apply to act.'); return
+    plan=None
+    try: plan=preflight(result['domain'],result['selected'],crawlers)
+    except (GuardError,OSError,IOError) as e:
+        show_plan(result,crawlers,None)
+        print('Cannot apply safely:',e,'No changes.'); return
+    show_plan(result,crawlers,plan)
+    if args.dry_run or os.geteuid()!=0:
+        print('PLAN ONLY; no changes.' if args.dry_run else 'Root required to apply; no changes.'); return
+    if not args.yes and not confirm(): print('DECLINED; no configuration changed.'); return
     lock=state_setup()
-    try: apply(result['domain'],result['selected'],crawlers)
+    try: apply(result['domain'],result['selected'],crawlers,expected=plan)
     finally: os.close(lock)
 if __name__=='__main__':
     try: main()
