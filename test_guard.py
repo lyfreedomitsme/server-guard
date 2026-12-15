@@ -36,6 +36,49 @@ class Tests(unittest.TestCase):
             self.assertFalse(a['selected']); self.assertFalse(a['crawlers'])
             for expected in ('404_SCAN_OR_BROKEN_LINKS','CONCENTRATED_LOG_IP','METHOD_BURST','SENSITIVE_ENDPOINT_TRAFFIC','EMPTY_USER_AGENT'):
                 self.assertTrue(any(x.startswith(expected+':') for x in a['signals']),expected)
+    def test_short_historical_burst_not_diluted(self):
+        stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime(NOW-1800))
+        rows=[line('192.0.2.%d'%i,path='/tag/test',status='503' if i<=45 else '200',stamp=stamp) for i in range(1,151)]
+        for offset in range(600,3600,60):
+            if abs(offset-1800)<300: continue
+            other=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime(NOW-offset))
+            rows.extend(line('198.51.100.1','Mozilla/5.0',path='/article',stamp=other) for _ in range(80))
+        with patch.dict(scope,{'AUTO_SCAN':True,'WORDPRESS':True,'HISTORY':None}):
+            old=scope['earlier_sample'](rows,NOW)
+            self.assertEqual(len(old['selected']),1)
+            self.assertEqual(old['selected'][0]['errors'],45)
+            self.assertEqual(old['codes']['503'],45)
+            self.assertEqual(old['selected'][0]['requests'],150)
+            self.assertIsNone(scope['HISTORY'])
+            self.assertFalse(scope['analyze'](rows,NOW)['selected'])
+    def test_protection_status_inventory(self):
+        import contextlib, io
+        with tempfile.TemporaryDirectory() as td:
+            state=os.path.join(td,'state')
+            with patch.dict(scope,{'STATE':state,'trusted_dir':lambda p:None}):
+                out=io.StringIO()
+                with contextlib.redirect_stdout(out): scope['protection_status']()
+                self.assertIn('НЕ УСТАНОВЛЕНА',out.getvalue())
+                self.assertFalse(os.path.exists(state))
+                os.mkdir(state)
+                out=io.StringIO()
+                with contextlib.redirect_stdout(out): scope['protection_status']()
+                self.assertIn('НЕТ ЗАРЕГИСТРИРОВАННЫХ',out.getvalue())
+                if os.geteuid()!=0: return
+                path=os.path.join(td,'managed.conf')
+                with open(path,'wb') as f: f.write(b'example')
+                profile={'domain':'example.test','backend':'nginx','mode':'rate','files':[[path,'example']]}
+                import json
+                manifest=os.path.join(state,'example.test.json')
+                with open(manifest,'w') as f: json.dump(profile,f)
+                os.chmod(manifest,0o600)
+                out=io.StringIO()
+                with contextlib.redirect_stdout(out): scope['protection_status']()
+                self.assertIn('УСТАНОВЛЕНА (файлы совпадают',out.getvalue())
+                os.unlink(path)
+                out=io.StringIO()
+                with contextlib.redirect_stdout(out): scope['protection_status']()
+                self.assertIn('НЕ ПОДТВЕРЖДЕНА',out.getvalue())
     def test_auto_history_never_becomes_live_candidate(self):
         stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime(NOW-600))
         rows=[line('192.0.2.%d'%i,path='/tag/test',status='503',stamp=stamp) for i in range(1,151)]
