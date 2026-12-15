@@ -39,6 +39,17 @@ DYNAMIC = re.compile(r'\.php(?:/|$)', re.I)
 WP_PATTERN = r'^/(?!wp-admin(?:/|[?]|$)|wp-login[.]php(?:/|[?]|$)|wp-cron[.]php(?:/|[?]|$)|xmlrpc[.]php(?:/|[?]|$)|wp-json(?:/|[?]|$)|wp-content(?:/|[?]|$)|wp-includes(?:/|[?]|$)|[.]well-known(?:/|[?]|$))(?![^?]*[.](?:css|js|mjs|map|jpg|jpeg|png|gif|webp|avif|ico|svg|woff|woff2|ttf|otf|eot|mp4|webm|mp3|ogg|pdf|zip|gz|txt|xml)(?:[?]|$))[^?]*(?:[?].*)?$'
 WP_DYNAMIC = re.compile(WP_PATTERN,re.I)
 
+def wp_route(raw):
+    path=raw.split('?',1)[0].lower()
+    if path=='/wp-json' or path.startswith('/wp-json/') or re.search(r'(?:[?&])rest_route=',raw,re.I): return 'REST'
+    if path=='/wp-admin' or path.startswith('/wp-admin/') or path.startswith('/wp-login.php'): return 'ADMIN'
+    if path.startswith('/tag/'): return 'TAG'
+    if path.startswith('/category/'): return 'CATEGORY'
+    if re.search(r'/page/[0-9]+(?:/|$)',path): return 'PAGINATION'
+    if re.search(r'(?:[?&])s=',raw,re.I): return 'SEARCH'
+    if WP_DYNAMIC.match(raw): return 'PUBLIC_CANDIDATE'
+    return 'EXCLUDED'
+
 def is_dynamic(raw,method):
     if WORDPRESS:
         return method in ('GET','HEAD') and bool(WP_DYNAMIC.match(raw)) and not re.search(r'(?:[?&])rest_route=',raw,re.I)
@@ -103,7 +114,7 @@ def utc_arg(value):
         fail('Use UTC timestamps YYYY-MM-DDTHH:MM:SSZ')
 
 def analyze(lines, now):
-    total=0; dynamic=0; rejected=0; groups={}; named={}; codes=collections.Counter(); routes=collections.Counter(); cache={}; search_ips=collections.Counter(); hot_ips=collections.Counter(); methods=collections.Counter(); minute_codes=collections.Counter()
+    total=0; dynamic=0; rejected=0; groups={}; named={}; codes=collections.Counter(); routes=collections.Counter(); cache={}; search_ips=collections.Counter(); hot_ips=collections.Counter(); methods=collections.Counter(); minute_codes=collections.Counter(); wp_routes=collections.Counter()
     start,end=HISTORY if HISTORY else (now-WINDOW,now+5)
     for line in lines:
         m=LOG.match(line)
@@ -118,6 +129,7 @@ def analyze(lines, now):
             if provider!='other': search_ips[(provider,ip)]+=1
         path=raw.split('?',1)[0]
         dyn=is_dynamic(raw,method)
+        if WORDPRESS: wp_routes[wp_route(raw)]+=1
         if dyn: dynamic+=1
         if code in ('403','429','444'): rejected+=1; continue
         if dyn: hot_ips[ip]+=1
@@ -151,7 +163,7 @@ def analyze(lines, now):
     profiles=[{'ua':ua,'requests':g['n'],'ips':len(g['ips']),'dynamic':g['dyn'],'errors':g['errors'],'peak':max(g['minutes'].values()) if g['minutes'] else 0} for ua,g in groups.items()]
     profiles.sort(key=lambda g:(-g['errors'],-g['requests'],g['ua']))
     minutes=[(time.strftime('%Y-%m-%dT%H:%MZ',time.gmtime(m*60)),minute_codes[(m,'other')]+minute_codes[(m,'5xx')],minute_codes[(m,'5xx')]) for m in sorted(set(m for m,_ in minute_codes))]
-    return {'profiles':profiles[:12],'minutes':minutes,'total':total,'dynamic':dynamic,'rejected':rejected,'codes':dict(codes),'selected':selected[:12],'crawlers':crawlers,'search_ips':search_ips.most_common(SEARCH_LIMIT),'hot_ips':hot_ips.most_common(8),'methods':dict(methods)}
+    return {'wp_routes':dict(wp_routes),'profiles':profiles[:12],'minutes':minutes,'total':total,'dynamic':dynamic,'rejected':rejected,'codes':dict(codes),'selected':selected[:12],'crawlers':crawlers,'search_ips':search_ips.most_common(SEARCH_LIMIT),'hot_ips':hot_ips.most_common(8),'methods':dict(methods)}
 
 def discover_logs(domain, now):
     patterns=['/var/log/httpd/domains/*.log','/var/log/apache2/domains/*.log','/var/log/nginx/domains/*.log','/var/www/httpd-logs/*.access.log','/www/wwwlogs/*.log','/var/www/*/data/logs/*.access.log','/var/www/*/data/logs/*.log','/var/log/nginx/*.access.log','/var/log/nginx/*.log','/var/log/apache2/*.access.log','/var/log/httpd/*.access.log','/www/server/panel/vhost/logs/*.log','/var/log/fastpanel2/*.log']
@@ -193,6 +205,7 @@ def inspect(domain):
         for g in result['profiles']:
             if g['requests']>=10 or g['errors']:
                 print('  UA_EVIDENCE requests=%d unique_ips=%d dynamic=%d 5xx=%d peak_dynamic/min=%d UA=%s'%(g['requests'],g['ips'],g['dynamic'],g['errors'],g['peak'],g['ua']))
+        if WORDPRESS: print('  WP_ROUTES',json.dumps(result['wp_routes'],sort_keys=True),'(REST/admin excluded from automatic rate policy)')
         if HISTORY:
             for stamp,n,errors in result['minutes']: print('  MINUTE_UTC %s requests=%d 5xx=%d'%(stamp,n,errors))
         if VERIFY_DNS:
@@ -494,7 +507,7 @@ def managed_profiles(domain=''):
             st=os.lstat(path)
             if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_mode & 0o077 or st.st_size>2*1024*1024: fail('Unsafe manifest')
             raw=read_bytes(path); data=json.loads(decode(raw))
-            if data.get('domain')!=name or data.get('backend','nginx') not in ('nginx','apache') or not isinstance(data.get('files'),list): fail('Invalid manifest')
+            if not isinstance(data,dict) or data.get('domain')!=name or data.get('backend','nginx') not in ('nginx','apache') or not isinstance(data.get('files'),list): fail('Invalid manifest')
             result.append((name,data,digest(raw)))
         except (GuardError,OSError,IOError,ValueError,TypeError) as e:
             print('WARNING: cannot list managed profile',name,':',e,file=sys.stderr)
@@ -597,6 +610,7 @@ def show_plan(result,crawlers,plan):
     if OBSERVE: print('OBSERVE: Nginx records excess matches but does not reject them. This is a real configuration change.')
     if POLICY=='rate': print('Coverage estimates matched traffic, not rejected traffic; burst allowance and timing affect the result.')
     if ALLOW: print('Allowlist exclusions are not subtracted from sample coverage.')
+    if WORDPRESS: print('WordPress classification is heuristic; public URL shapes can be cached or served statically. Admin, REST, POST and common static assets are excluded.')
     print('Risk: User-Agent can be spoofed; legitimate visitors may match. No firewall, SSH, SWAP, DNS or database configuration changes.')
 
 def confirm():
@@ -806,6 +820,7 @@ def main():
     parser.add_argument('--wordpress',action='store_true',help='Explicit WordPress pretty-permalink detection; Nginx rate-only protection')
     parser.add_argument('--since',help='Historical UTC start YYYY-MM-DDTHH:MM:SSZ; requires explicit domain/log')
     parser.add_argument('--until',help='Historical UTC end YYYY-MM-DDTHH:MM:SSZ; inclusive, report only')
+    parser.add_argument('--sar-file',help='Optional local sysstat archive for historical CPU/load/RAM context (same UTC day)')
     parser.add_argument('--observe',action='store_true',help='Nginx limit_req_dry_run; requires --apply or --dry-run')
     args=parser.parse_args()
     WORDPRESS=args.wordpress; OBSERVE=args.observe; HISTORY=None
@@ -815,6 +830,7 @@ def main():
             parser.error('History requires --since --until --domain --log; report-only')
         HISTORY=(utc_arg(args.since),utc_arg(args.until))
         if not 0<=HISTORY[1]-HISTORY[0]<=86400: parser.error('Historical interval must be 0..24 hours')
+    if args.sar_file and (not HISTORY or not os.path.isabs(args.sar_file) or args.since[:10]!=args.until[:10]): parser.error('--sar-file requires history, absolute archive path and same UTC day')
     if OBSERVE and (not (args.apply or args.dry_run) or args.policy=='block'): parser.error('--observe requires --apply or --dry-run with rate policy')
     if WORDPRESS and args.block_crawlers: parser.error('--wordpress does not combine with broad crawler blocking')
     BACKEND=args.backend; POLICY=args.policy or 'rate'; RATE=args.rate or 5; ALLOW=args.allow; TTL=args.ttl; EXTRA_INCLUDE=args.include; EXTRA_LOG=args.log; VERIFY_DNS=args.verify_search; CF_CHECK=args.cloudflare_check; EXTERNAL_EXPIRY=args.external_expiry
@@ -844,6 +860,14 @@ def main():
     if HISTORY:
         print('HISTORICAL UTC interval',args.since,args.until,'classification='+('wordpress' if WORDPRESS else 'php'),'report only')
         inspect(domain)
+        if args.sar_file:
+            print('=== SYSSTAT ARCHIVE CONTEXT (verify date/timezone in header; interval averages, not per-request causality) ===')
+            try:
+                if not stat.S_ISREG(os.stat(args.sar_file).st_mode): fail('Not a regular sysstat archive')
+                rc,out,err=command(['env','TZ=UTC','S_TIME_FORMAT=ISO','sar','-q','-u','-r','-f',args.sar_file,'-s',args.since[11:19],'-e',args.until[11:19]],30)
+                if rc: print('SYSSTAT unavailable, exit='+str(rc))
+                else: print(out)
+            except (GuardError,OSError,IOError): print('SYSSTAT unavailable')
         print('Historical report only; no current protection plan or configuration changes.')
         return
     report_only=args.dry_run
@@ -864,7 +888,7 @@ def main():
     if not candidates and not args.block_crawlers: print('No matching suspicious pattern in the bounded recent sample. No changes.'); cpu(); return
     result=candidates[0][1] if candidates else {'domain':domain,'selected':[],'crawlers':[]}
     crawlers=[] if WORDPRESS else KNOWN_CRAWLERS if args.block_crawlers else [g['name'] for g in result['crawlers']]
-    if args.rate is None: RATE=adaptive_rate(result)
+    if args.rate is None: RATE=adaptive_rate(dict(result,crawlers=[])) if WORDPRESS else adaptive_rate(result)
     plan=None
     try: plan=preflight(result['domain'],result['selected'],crawlers)
     except (GuardError,OSError,IOError) as e:
