@@ -1,0 +1,14 @@
+[Unit]
+Description=Server Guard read-only HTTP traffic and load monitor
+After=network.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/bin/bash /usr/local/lib/server-guard/server_guard.sh --monitor --interval 60
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
