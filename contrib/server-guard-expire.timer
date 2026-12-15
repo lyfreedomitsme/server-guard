@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Server Guard rule expiry every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=15s
+Unit=server-guard-expire.service
+
+[Install]
+WantedBy=timers.target
