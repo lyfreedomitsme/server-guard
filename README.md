@@ -113,6 +113,19 @@ bash server_guard.sh --domain example.com --ttl 3600 --external-expiry
 
 Timer проверяет срок примерно каждую минуту; истечение означает успешное удаление и reload, а не гарантированное отключение при недоступном worker/веб-сервере. При ошибке очистка будет повторяться. При --external-expiry необходимо действительно запустить внешний worker или --monitor --expire. Не выключайте timer, пока имеются временные правила. При обновлении скрипта обновите и его установленную локальную копию. Мониторинг не устанавливает новые правила без отдельного подтверждения.
 
+Опционально, после установки проверенной локальной копии скрипта, можно включить постоянное read-only наблюдение:
+
+```bash
+install -m 0644 contrib/server-guard-monitor.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now server-guard-monitor.service
+journalctl -u server-guard-monitor.service -f
+# Остановить мониторинг (не снимает действующие правила):
+systemctl disable --now server-guard-monitor.service
+```
+
+Мониторинг пишет в системный журнал; timer очистки управляется отдельно.
+
 ## Проверки и тестирование
 
 ```bash
