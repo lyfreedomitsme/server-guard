@@ -1,0 +1,7 @@
+[Unit]
+Description=Remove expired Server Guard managed rules
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /usr/local/lib/server-guard/server_guard.sh --expire-only
+User=root
