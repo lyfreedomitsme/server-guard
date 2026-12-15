@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Server Guard 0.2.0 — Linux / Bash 4.2+ / Python 2.7 or 3
+# Server Guard 0.8.0 — Linux / Bash 4.2+ / Python 2.7 or 3
 set -o pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 if command -v python3 >/dev/null 2>&1; then PY=python3
@@ -9,8 +9,16 @@ else echo 'Server Guard needs Python 2.7 or 3 (no automatic package installs).' 
 exec "$PY" - "$@" <<'PY'
 from __future__ import print_function
 import argparse, calendar, collections, datetime, errno, fcntl, glob, hashlib
-import json, os, re, stat, subprocess, sys, tempfile, time
-VERSION = '0.2.0'
+import json, os, re, stat, subprocess, sys, tempfile, time, socket
+VERSION = '0.8.0'
+POLICY = 'block'
+RATE = 5
+ALLOW = []
+TTL = 0
+EXTRA_INCLUDE = None
+EXTRA_LOG = None
+VERIFY_DNS = False
+SEARCH_LIMIT = 12
 STATE = '/var/lib/server-guard'
 GLOBAL = '/etc/nginx/conf.d'
 MAX_FILES, MAX_BYTES, MAX_LINES, WINDOW = 12, 4*1024*1024, 10000, 300
@@ -59,7 +67,7 @@ def sample_file(path):
         return decode(f.read(MAX_BYTES)).splitlines()[-MAX_LINES:]
 
 def analyze(lines, now):
-    total=0; dynamic=0; rejected=0; groups={}; named={}; codes=collections.Counter(); routes=collections.Counter(); cache={}
+    total=0; dynamic=0; rejected=0; groups={}; named={}; codes=collections.Counter(); routes=collections.Counter(); cache={}; search_ips=collections.Counter()
     for line in lines:
         m=LOG.match(line)
         if not m: continue
@@ -68,6 +76,9 @@ def analyze(lines, now):
         ts=cache[stamp]
         if ts is None or ts<now-WINDOW or ts>now+5: continue
         total+=1; codes[code]+=1
+        if SEARCH_CLAIM.search(ua):
+            provider='google' if re.search('googlebot',ua,re.I) else 'yandex' if re.search('yandex',ua,re.I) else 'other'
+            if provider!='other': search_ips[(provider,ip)]+=1
         path=raw.split('?',1)[0]
         dyn=bool(DYNAMIC.search(path))
         if dyn: dynamic+=1
@@ -99,11 +110,15 @@ def analyze(lines, now):
         if g['n']>=120 and g['dyn']*2>=g['n'] and peak>=60 and g['n']*10>=total:
             crawlers.append({'name':name,'requests':g['n'],'dynamic':g['dyn'],'peak':peak})
     crawlers.sort(key=lambda g:(-g['requests'],g['name']))
-    return {'total':total,'dynamic':dynamic,'rejected':rejected,'codes':dict(codes),'selected':selected[:12],'crawlers':crawlers}
+    return {'total':total,'dynamic':dynamic,'rejected':rejected,'codes':dict(codes),'selected':selected[:12],'crawlers':crawlers,'search_ips':search_ips.most_common(SEARCH_LIMIT)}
 
 def discover_logs(domain, now):
-    patterns=['/var/log/httpd/domains/*.log','/var/log/apache2/domains/*.log','/var/log/nginx/domains/*.log','/var/www/httpd-logs/*.access.log','/www/wwwlogs/*.log','/var/www/*/data/logs/*.access.log']
+    patterns=['/var/log/httpd/domains/*.log','/var/log/apache2/domains/*.log','/var/log/nginx/domains/*.log','/var/www/httpd-logs/*.access.log','/www/wwwlogs/*.log','/var/www/*/data/logs/*.access.log','/var/www/*/data/logs/*.log','/var/log/nginx/*.access.log','/var/log/nginx/*.log','/var/log/apache2/*.access.log','/var/log/httpd/*.access.log','/www/server/panel/vhost/logs/*.log','/var/log/fastpanel2/*.log']
     found=[]; seen=set()
+    if EXTRA_LOG:
+        st=os.stat(EXTRA_LOG)
+        if not stat.S_ISREG(st.st_mode): fail('Custom log must be a regular file')
+        return [(st.st_mtime,domain,EXTRA_LOG)]
     for pat in patterns:
         for p in glob.glob(pat):
             name=os.path.basename(p)
@@ -132,6 +147,9 @@ def inspect(domain):
             print('  PROFILE requests=%d unique_ips=%d peak/min=%d route=%s UA=%s' % (g['requests'],g['ips'],g['peak'],g['route'],g['ua']))
         for g in result['crawlers']:
             print('  CRAWLER name=%s requests=%d peak/min=%d'%(g['name'],g['requests'],g['peak']))
+        if VERIFY_DNS:
+            for (provider,ip),n in result['search_ips']:
+                print('SEARCH_DNS provider=%s ip=%s requests=%d status=%s (logged address only)'%(provider,ip,n,verify_search(provider,ip)))
         if score and (d not in best or score>best[d][0]): best[d]=(score,result)
     return sorted(best.values(),key=lambda x:(-x[0],x[1]['domain']))
 
@@ -173,12 +191,13 @@ def target_includes(dump,domain):
         if len(names)!=1 or len(re.findall(r'^\s*server\s*\{',body,re.M))!=1 or not set(names[0].split()).issubset({domain,'www.'+domain}):
             fail('Shared or ambiguous vhost; manual integration required: '+file)
         patterns=re.findall(r'^\s*include\s+([^;\s]+);',body,re.M)
-        matches=[p for p in patterns if p.endswith('*') and allowed.match(p)]
+        matches=[p for p in patterns if (p.endswith('*') and allowed.match(p)) or (EXTRA_INCLUDE and p==EXTRA_INCLUDE)]
         if len(matches)!=1: fail('No unique supported vhost include: '+file)
         pattern=matches[0]
         # Ensure the same include isn't used by other config blocks.
         if len(re.findall(r'^\s*include\s+'+re.escape(pattern)+r'\s*;',dump,re.M))!=1: fail('Shared include: '+pattern)
-        dest=pattern[:-1]+('server_guard' if pattern.endswith('_*') else '_server_guard')
+        if not server_level_include(body,pattern): fail('Include is not uniquely at server scope: '+pattern)
+        dest=pattern[:-6]+'server_guard.conf' if pattern.endswith('/*.conf') else pattern[:-1]+('server_guard' if pattern.endswith('_*') else '_server_guard')
         listeners=[]
         for addr,opts in re.findall(r'^\s*listen\s+([^;\s]+)([^;\n]*);',body,re.M):
             if 'default_server' in opts: fail('Default vhost requires manual integration')
@@ -205,8 +224,18 @@ def config_files(domain, profiles, targets, crawlers=()):
     if crawlers:
         if not set(crawlers).issubset(set(KNOWN_CRAWLERS)): fail('Unknown crawler')
         rows+=['map $http_user_agent $'+tag+'_crawler {','    default 0;','    "~*(Googlebot|Yandex|Bingbot|DuckDuckBot)" 0;','    "~*(?<![A-Za-z0-9_-])('+ '|'.join(crawlers) +')(?![A-Za-z0-9_-])" 1;','}']
-    snippet=['# Managed by Server Guard '+VERSION,'if ($'+tag+'_block = 1) { return 403; }']
-    if crawlers: snippet.append('if ($'+tag+'_crawler = 1) { return 403; }')
+    rows+=['geo $remote_addr $'+tag+'_allow {','    default 0;']
+    for ip in ALLOW: rows.append('    '+ip+' 1;')
+    rows+=['}']
+    rows+=['map "$'+tag+'_allow:$'+tag+'_block" $'+tag+'_deny {','    default 0;','    "0:1" 1;','}']
+    if crawlers:
+        rows+=['map "$'+tag+'_allow:$'+tag+'_crawler" $'+tag+'_named {','    default 0;','    "0:1" 1;','}']
+    if POLICY=='rate':
+        rows+=['map $'+tag+'_deny $'+tag+'_key {','    default "";','    1 flood;','}', 'limit_req_zone $'+tag+'_key zone='+tag+'_zone:1m rate='+str(RATE)+'r/s;']
+        snippet=['# Managed by Server Guard '+VERSION,'limit_req zone='+tag+'_zone burst='+str(max(2,RATE*2))+' nodelay;','limit_req_status 429;']
+    else:
+        snippet=['# Managed by Server Guard '+VERSION,'if ($'+tag+'_deny = 1) { return 403; }']
+    if crawlers: snippet.append('if ($'+tag+'_named = 1) { return 403; }')
     files=[(global_path, ('\n'.join(rows)+'\n').encode('ascii'))]
     files.extend((p,('\n'.join(snippet)+'\n').encode('ascii')) for p,_ in targets)
     return files
@@ -270,7 +299,12 @@ def rollback(domain):
 
 def preflight(domain,profiles,crawlers):
     required(['systemctl','is-active','nginx'])
-    dump=nginx_dump(); targets=target_includes(dump,domain); files=config_files(domain,profiles,targets,crawlers)
+    dump=nginx_dump()
+    if POLICY=='rate' and re.search(r'(?m)^\s*limit_req(?:\s|_status\s|_dry_run\s)',dump):
+        fail('Existing limit_req policy detected; refusing to override inheritance. Use explicit --policy block or integrate manually.')
+    if ALLOW and re.search(r'(?im)^\s*real_ip_header\s+',dump):
+        fail('IP allowlist with a configured proxy chain requires manual trust review; no automatic changes')
+    targets=target_includes(dump,domain); files=config_files(domain,profiles,targets,crawlers)
     for p,_ in files:
         trusted_dir(os.path.dirname(p))
         if os.path.lexists(p): fail('Already exists: '+p+'; use --rollback first if managed')
@@ -303,7 +337,10 @@ def show_plan(result,crawlers,plan):
         print('Origin probes:',', '.join('%s:%d'%listener for _,listener in targets))
     print('State file:',manifest(result['domain']))
     print('Actions after approval: verify configuration again, create managed files, nginx -t, reload nginx, probe responses, compare CPU, rollback on failed checks.')
-    print('Scope: one vhost; browser signatures only on PHP routes; selected named crawlers on that vhost. Rules persist until --rollback '+result['domain'])
+    print('POLICY:',POLICY,'shared matched-profile rate='+str(RATE)+'r/s' if POLICY=='rate' else 'HTTP 403','allowlist='+','.join(ALLOW),'ttl='+str(TTL)+'s')
+    if TTL: print('Expiry requires an active Server Guard timer or a running --monitor --expire process; rules remain until cleanup actually runs.')
+    print('Scope: one vhost; browser signatures only on PHP routes; selected named crawlers on that vhost. Rollback: --rollback '+result['domain'])
+    if POLICY=='rate': print('Coverage estimates matched traffic, not rejected traffic; burst allowance and timing affect the result.')
     print('Risk: User-Agent can be spoofed; legitimate visitors may match. No firewall, SSH, SWAP, DNS or database configuration changes.')
 
 def confirm():
@@ -328,7 +365,7 @@ def apply(domain,profiles,crawlers,expected=None):
         print('BEFORE',listener,before[listener])
     before_cpu=cpu()
     path=manifest(domain)
-    atomic_new(path,json.dumps({'domain':domain,'files':[(p,decode(body)) for p,body in files]}).encode('ascii'),0o600)
+    atomic_new(path,json.dumps({'domain':domain,'expires_at':int(time.time())+TTL if TTL else 0,'files':[(p,decode(body)) for p,body in files]}).encode('ascii'),0o600)
     created=[]; reload_attempted=False
     try:
         for p,body in files:
@@ -337,10 +374,10 @@ def apply(domain,profiles,crawlers,expected=None):
         if not all(p in loaded for p,_ in files): fail('Generated include not loaded by nginx')
         reload_attempted=True; required(['systemctl','reload','nginx']); time.sleep(1)
         for _,listener in targets:
-            if profiles:
+            if profiles and POLICY=='block' and not ALLOW:
                 test=http_probe(domain,listener,profiles[0]['ua'],profiles[0]['route']); print('BLOCK TEST',listener,test)
                 if not test.startswith('403 '): fail('Block probe did not return 403')
-            if crawlers:
+            if crawlers and not ALLOW:
                 test=http_probe(domain,listener,crawlers[0]+'/1.0','/'); print('CRAWLER TEST',listener,test)
                 if not test.startswith('403 '): fail('Crawler probe did not return 403')
             after=http_probe(domain,listener,'Mozilla/5.0','/'); print('AFTER',listener,after)
@@ -354,16 +391,119 @@ def apply(domain,profiles,crawlers,expected=None):
     print('APPLIED',domain,'profiles='+str(len(profiles)),'crawler_filter='+','.join(crawlers)); after_cpu=cpu()
     if before_cpu is not None and after_cpu is not None:
         print('MEASURED CPU before=%.1f%% after=%.1f%% change=%+.1f percentage points (short snapshots, not proof of causation)'%(before_cpu,after_cpu,after_cpu-before_cpu))
-    print('Persistent rules; review after incident and remove with --rollback '+domain)
+    print('Expiry recorded in manifest (cleanup worker required)' if TTL else 'Persistent rules; review after incident and remove with --rollback '+domain)
+
+
+def server_level_include(body,pattern):
+    token=re.compile(r'''#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[{};]|[^\s{};#]+''')
+    stack=[]; words=[]; count=0
+    for m in token.finditer(body):
+        t=m.group(0)
+        if t.startswith('#'): continue
+        if t=='{':
+            stack.append(words[0] if words else ''); words=[]
+        elif t=='}':
+            if not stack: return False
+            stack.pop(); words=[]
+        elif t==';':
+            if words==['include',pattern] and stack==['server']: count+=1
+            words=[]
+        else: words.append(t)
+    return not stack and count==1
+
+def ip_bytes(ip):
+    for family in (socket.AF_INET,socket.AF_INET6):
+        try: return family,socket.inet_pton(family,ip)
+        except (socket.error,ValueError): pass
+    return None
+
+def valid_network(value):
+    parts=value.split('/')
+    if len(parts)>2: return False
+    parsed=ip_bytes(parts[0])
+    if not parsed: return False
+    if len(parts)==1: return True
+    return bool(re.match(r'^[0-9]{1,3}$',parts[1])) and 0<=int(parts[1])<=(32 if parsed[0]==socket.AF_INET else 128)
+
+def verify_search(provider,ip):
+    parsed=ip_bytes(ip)
+    if not parsed: return 'invalid-address'
+    suffixes={'google':('googlebot.com',),'yandex':('yandex.ru','yandex.net','yandex.com')}
+    if provider not in suffixes: return 'unsupported'
+    resolver="import socket,sys; print(socket.gethostbyaddr(sys.argv[1])[0])"
+    try:
+        rc,out,_=command([sys.executable,'-c',resolver,ip],3)
+        if rc: return 'unverified-ptr'
+        host=out.strip().lower().rstrip('.')
+        if not valid_domain(host) or not any(host.endswith('.'+s) for s in suffixes[provider]): return 'unverified-domain'
+        resolver="import socket,sys; print('\\n'.join(sorted(set(x[4][0] for x in socket.getaddrinfo(sys.argv[1],None)))))"
+        rc,out,_=command([sys.executable,'-c',resolver,host],3)
+        if rc: return 'unverified-forward'
+        return 'verified' if parsed in [ip_bytes(x) for x in out.splitlines()] else 'unverified-forward'
+    except (GuardError,OSError): return 'unverified-resolver'
+
+def adaptive_rate(result):
+    peak=sum(g.get('peak',0) for g in result['selected'])
+    return max(2,min(20,int((peak+299)//300)))
+
+def expire_managed():
+    if not os.path.isdir(STATE): print('No managed rules.'); return
+    lock=state_setup()
+    try:
+        for path in sorted(glob.glob(os.path.join(STATE,'*.json'))):
+            domain=os.path.basename(path)[:-5]
+            if not valid_domain(domain): continue
+            try:
+                st=os.lstat(path)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_mode & 0o077: fail('Unsafe manifest')
+                data=json.loads(decode(read_bytes(path)))
+                expiry=data.get('expires_at',0)
+                if expiry and expiry<=int(time.time()):
+                    print('EXPIRED',domain); rollback(domain)
+            except (GuardError,OSError,IOError,ValueError) as e:
+                print('Expiry failed for',domain,':',e,file=sys.stderr)
+    finally: os.close(lock)
+
+def monitor(domain,interval,expire):
+    while True:
+        print('=== MONITOR UTC '+time.strftime('%Y-%m-%d %H:%M:%S',time.gmtime())+' ===')
+        cpu(); inspect(domain)
+        if expire: expire_managed()
+        sys.stdout.flush(); time.sleep(interval)
+
+def integration_hint():
+    print('Apache/other panels: analysis only unless a unique server-scope Nginx include is explicitly supplied.')
+    print('Apache mod_ratelimit controls bandwidth, not request frequency.')
+    print('Cloudflare: rules use UA/PHP matching, not CF-Connecting-IP. No real_ip trust settings are modified.')
 
 def main():
+    global POLICY,RATE,ALLOW,TTL,EXTRA_INCLUDE,EXTRA_LOG,VERIFY_DNS
     parser=argparse.ArgumentParser(description='Server Guard '+VERSION+' — bounded local HTTP flood mitigation')
     parser.add_argument('--version',action='version',version=VERSION)
     parser.add_argument('--domain',help='Limit inspection to one exact vhost')
     mode=parser.add_mutually_exclusive_group(); mode.add_argument('--apply',action='store_true',help='Preview and ask before applying'); mode.add_argument('--dry-run',action='store_true',help='Report and preview only, never ask or apply'); mode.add_argument('--rollback',metavar='DOMAIN',help='Remove only managed rules for domain')
     parser.add_argument('--yes',action='store_true',help='Explicitly approve without a terminal; requires --apply')
     parser.add_argument('--block-crawlers',action='store_true',help='Also block selected named crawlers; requires --domain and --apply')
+    mode.add_argument('--monitor',action='store_true',help='Foreground read-only monitoring')
+    mode.add_argument('--expire-only',action='store_true',help='Remove expired managed rules')
+    parser.add_argument('--expire',action='store_true',help='Allow monitor to remove expired rules')
+    parser.add_argument('--interval',type=int,default=60)
+    parser.add_argument('--ttl',type=int,default=0,help='Lifetime seconds; requires cleanup timer or monitor')
+    parser.add_argument('--policy',choices=['rate','block'],default='rate')
+    parser.add_argument('--rate',type=int,help='Shared matched-profile requests per second (1-100)')
+    parser.add_argument('--allow',action='append',default=[],help='Explicit IP/CIDR exemption (repeatable)')
+    parser.add_argument('--verify-search',action='store_true',help='Bounded reverse and forward DNS checks for logged Google/Yandex claims')
+    parser.add_argument('--include',help='Exact absolute existing unique server-level wildcard include')
+    parser.add_argument('--log',help='Explicit access-log path, requires --domain')
     args=parser.parse_args()
+    POLICY=args.policy; RATE=args.rate or 5; ALLOW=args.allow; TTL=args.ttl; EXTRA_INCLUDE=args.include; EXTRA_LOG=args.log; VERIFY_DNS=args.verify_search
+    if args.rate is not None and not 1<=args.rate<=100: parser.error('Rate must be 1-100')
+    if not 30<=args.interval<=3600 or not 0<=TTL<=604800: parser.error('Invalid interval/TTL')
+    if len(ALLOW)>64 or not all(valid_network(x) for x in ALLOW): parser.error('Invalid allowlist address/CIDR')
+    if args.log and (not args.domain or not os.path.isabs(args.log)): parser.error('--log requires an absolute path and --domain')
+    if EXTRA_INCLUDE and (not args.domain or not re.match(r'^/[A-Za-z0-9_./-]+(?:\*|\*\.conf)$',EXTRA_INCLUDE) or '/..' in EXTRA_INCLUDE): parser.error('Invalid explicit include; --domain required')
+    if args.expire and not args.monitor: parser.error('--expire requires --monitor')
+    if (args.expire or args.expire_only) and os.geteuid()!=0: fail('Expiry requires root')
     domain=(args.domain or '').lower()
     if args.domain and not valid_domain(domain): parser.error('Invalid domain')
     if args.yes and not args.apply: parser.error('--yes requires --apply')
@@ -373,15 +513,18 @@ def main():
     print('SERVER GUARD',VERSION,'mode='+('rollback' if args.rollback else 'dry-run' if args.dry_run else 'auto-approved' if args.yes else 'interactive'))
     if args.rollback:
         lock=state_setup(); rollback(args.rollback.lower()); os.close(lock); return
+    if args.expire_only: expire_managed(); return
+    if args.monitor: monitor(domain,args.interval,args.expire); return
     candidates=inspect(domain)
     if not candidates and not args.block_crawlers: print('No matching suspicious pattern in the bounded recent sample. No changes.'); return
     result=candidates[0][1] if candidates else {'domain':domain,'selected':[],'crawlers':[]}
     crawlers=KNOWN_CRAWLERS if args.block_crawlers else [g['name'] for g in result['crawlers']]
+    if args.rate is None: RATE=adaptive_rate(result)
     plan=None
     try: plan=preflight(result['domain'],result['selected'],crawlers)
     except (GuardError,OSError,IOError) as e:
         show_plan(result,crawlers,None)
-        print('Cannot apply safely:',e,'No changes.'); return
+        print('Cannot apply safely:',e,'No changes.'); integration_hint(); return
     show_plan(result,crawlers,plan)
     if args.dry_run or os.geteuid()!=0:
         print('PLAN ONLY; no changes.' if args.dry_run else 'Root required to apply; no changes.'); return
