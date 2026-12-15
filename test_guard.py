@@ -11,6 +11,8 @@ STAMP=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime(NOW))
 def line(ip, ua=UA,path='/viewforum.php?token=hidden',status='200',stamp=STAMP):
     return '%s - - [%s] "GET %s HTTP/1.1" %s 100 "-" "%s"'%(ip,stamp,path,status,ua)
 class Tests(unittest.TestCase):
+    def setUp(self):
+        scope.update(BACKEND='nginx',POLICY='block',RATE=5,ALLOW=[],TTL=0,EXTRA_INCLUDE=None,EXTRA_LOG=None,VERIFY_DNS=False)
     def test_detect(self):
         rows=[line('192.0.2.%d'%i) for i in range(1,151)]+[line('198.51.100.1','Googlebot')]
         a=scope['analyze'](rows,NOW); self.assertEqual(a['total'],151); self.assertEqual(len(a['selected']),1); self.assertEqual(a['selected'][0]['ips'],150); self.assertEqual(a['selected'][0]['route'],'/viewforum.php'); self.assertNotIn('hidden',str(a))
@@ -92,4 +94,56 @@ class Tests(unittest.TestCase):
                 def request(ua,route): return subprocess.check_output(['curl','-q','--noproxy','*','-s','-o','/dev/null','-w','%{http_code}','-A',ua,'http://127.0.0.1:%d%s'%(port,route)]).decode()
                 self.assertEqual(request(UA,'/viewforum.php'),'403'); self.assertEqual(request(UA,'/image.jpg'),'200'); self.assertEqual(request('Mozilla/5.0','/viewforum.php'),'200'); self.assertEqual(request('Googlebot','/viewforum.php'),'200'); self.assertEqual(request('YandexBot','/viewforum.php'),'200'); self.assertEqual(request('DotBot/1.2','/viewforum.php'),'403')
             finally: proc.terminate(); proc.wait(timeout=5)
+    def test_adaptive_rate(self):
+        for peak,want in [(0,2),(600,2),(1500,5),(100000,20)]:
+            self.assertEqual(scope['adaptive_rate']({'selected':[{'peak':peak}]}),want)
+    def test_network_and_scope(self):
+        for x in ('192.0.2.1','192.0.2.0/24','2001:db8::1','2001:db8::/32'):
+            self.assertTrue(scope['valid_network'](x))
+        for x in ('192.0.2.1;','192.0.2.0/33','2001:db8::/129','example.test','a/b/c'):
+            self.assertFalse(scope['valid_network'](x))
+        self.assertTrue(scope['server_level_include']('server { include /x/a*; location / { return 200; } }','/x/a*'))
+        self.assertFalse(scope['server_level_include']('server { location / { include /x/a*; } }','/x/a*'))
+    def test_dns_forward_confirmation(self):
+        f=scope['verify_search']
+        for ptr,forward,expected in [('crawl.googlebot.com','192.0.2.1','verified'),('crawl.googlebot.com.evil.test','192.0.2.1','unverified-domain'),('crawl.googlebot.com','192.0.2.2','unverified-forward')]:
+            with patch.dict(scope,{'command':lambda args,sec:(0,ptr if 'gethostbyaddr' in args[2] else forward,'')}):
+                self.assertEqual(f('google','192.0.2.1'),expected)
+    def test_expiry_only_due(self):
+        with tempfile.TemporaryDirectory() as td:
+            for domain,expiry in [('expired.test',NOW-1),('future.test',NOW+100),('persistent.test',0)]:
+                p=pathlib.Path(td)/(domain+'.json'); p.write_text('{"expires_at":%d}'%expiry); p.chmod(0o600)
+            seen=[]
+            with patch.dict(scope,{'STATE':td,'state_setup':lambda:os.open('/dev/null',os.O_RDONLY),'rollback':seen.append,'time':type('T',(),{'time':staticmethod(lambda:NOW)})}):
+                scope['expire_managed']()
+            if os.geteuid()==0: self.assertEqual(seen,['expired.test'])
+            else: self.assertEqual(seen,[])
+    def test_rate_nginx(self):
+        if not pathlib.Path('/usr/sbin/nginx').exists(): self.skipTest('nginx missing')
+        with tempfile.TemporaryDirectory() as td:
+            p=pathlib.Path(td); (p/'www').mkdir(); (p/'www'/'viewforum.php').write_text('ok')
+            sock=socket.socket(); sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]; sock.close()
+            with patch.dict(scope,{'POLICY':'rate','RATE':1}):
+                files=scope['config_files']('example.test',[{'ua':UA}],[(str(p/'snippet.conf'),('127.0.0.1',port))])
+            (p/'map.conf').write_bytes(files[0][1]); (p/'snippet.conf').write_bytes(files[1][1])
+            (p/'nginx.conf').write_text('pid '+td+'/nginx.pid; error_log '+td+'/error.log; events {} http { access_log off; include '+td+'/map.conf; server { listen 127.0.0.1:'+str(port)+'; server_name example.test; include '+td+'/snippet.conf; location / { root '+td+'/www; } } }')
+            args=['/usr/sbin/nginx','-p',td+'/', '-c',str(p/'nginx.conf')]
+            subprocess.check_call(args+['-t']); proc=subprocess.Popen(args+['-g','daemon off; master_process off;'])
+            try:
+                time.sleep(.2)
+                def req(ua): return subprocess.check_output(['curl','-q','--noproxy','*','-s','-o','/dev/null','-w','%{http_code}','-A',ua,'http://127.0.0.1:%d/viewforum.php'%port]).decode()
+                codes=[req(UA) for _ in range(10)]
+                self.assertIn('200',codes); self.assertIn('429',codes); self.assertEqual(req('Mozilla/5.0'),'200')
+            finally: proc.terminate(); proc.wait(timeout=5)
+    def test_apache_plan(self):
+        doc='''<VirtualHost *:80>
+ServerName example.test
+ServerAlias www.example.test
+IncludeOptional /etc/apache2/guard/example.test/*.conf
+</VirtualHost>
+'''
+        with patch.dict(scope,{'POLICY':'block','apache_snapshot':lambda:('apache2','apache2ctl',[('/etc/apache2/site.conf',doc)]),'command':lambda *a:(3,'','')}):
+            h,targets,files=scope['apache_plan']('example.test',[{'ua':UA}],['DotBot'])
+            self.assertEqual(targets,[('/etc/apache2/guard/example.test/server_guard.conf',('127.0.0.1',80))])
+            self.assertIn(b'RewriteRule ^ - [F,L]',files[0][1])
 if __name__=='__main__': unittest.main(verbosity=2)
