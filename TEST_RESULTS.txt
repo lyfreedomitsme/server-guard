@@ -1,3 +1,6 @@
+0.16.0: fault-injection tests and extended same-route distinct-source benchmark added; verify current CI.
+0.14.0: six CI jobs passed: https://github.com/lyfreedomitsme/server-guard/actions/runs/50491514225
+
 0.14.0: conditional panel/runtime adapters and narrow source-route policies, verify exact revision CI.
 0.13.0: six CI jobs passed; AlmaLinux 8 57 tests; isolated benchmark 120 -> 5 flood backend hits, normal 30/30 and login 10/10; https://github.com/lyfreedomitsme/server-guard/actions/runs/50490997399
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Server Guard 0.14.0 — Linux / Bash 4.2+ / Python 2.7 or 3
+# Server Guard 0.16.0 — Linux / Bash 4.2+ / Python 2.7 or 3
 set -o pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C PYTHONIOENCODING=utf-8
 cd / || exit 1
@@ -13,7 +13,7 @@ exec /usr/bin/env -i PATH="$PATH" LC_ALL=C PYTHONIOENCODING=utf-8 "$PY" -s -B - 
 from __future__ import print_function
 import argparse, calendar, collections, datetime, errno, fcntl, glob, hashlib
 import json, os, re, stat, subprocess, sys, tempfile, time, socket, fnmatch, signal, contextlib, select
-VERSION = '0.14.0'
+VERSION = '0.16.0'
 BACKEND = 'nginx'
 POLICY = 'block'
 RATE = 5
@@ -129,6 +129,20 @@ def cleanup_signals():
         yield
     finally:
         for sig,handler in reversed(saved): signal.signal(sig,handler)
+
+@contextlib.contextmanager
+def defer_interrupt():
+    # A signal received during an atomic file/state operation must not be
+    # lost. Complete that tiny critical section, then enter normal rollback.
+    pending=[]; saved=[]
+    def remember(signum,frame): pending.append(signum)
+    try:
+        for sig in (signal.SIGHUP,signal.SIGTERM,signal.SIGINT):
+            saved.append((sig,signal.signal(sig,remember)))
+        yield
+    finally:
+        for sig,handler in reversed(saved): signal.signal(sig,handler)
+    if pending: raise KeyboardInterrupt
 
 def read_bytes(p,limit=MAX_COMMAND_OUTPUT):
     with regular_open(p) as f:
@@ -667,6 +681,24 @@ def finish_manifest(path,record):
     finally:
         if os.path.lexists(tmp): os.unlink(tmp)
 
+def validate_reload_command(info,binary):
+    # Accept only a single conventional nginx -s reload or kill -HUP
+    # systemd action, never a shell, restart, or a custom helper.
+    if info.count('{ path=')!=1: fail('Unknown nginx ExecReload action')
+    match=re.search(r'\{ path=([^ ;}]+)\s*;\s*argv\[\]=(.*?)\s*;\s*ignore_errors=no(?:\s*;|\s*\})',info,re.S)
+    if not match: fail('Cannot verify nginx ExecReload command')
+    path,args=match.groups()
+    argv=args.strip().split(None,1)
+    if len(argv)!=2 or not argv[0].startswith('/') or os.path.realpath(argv[0])!=os.path.realpath(path):
+        fail('Unexpected nginx reload executable')
+    tail=argv[1].strip()
+    if os.path.realpath(path)==binary:
+        # nginx packages commonly include these two harmless global options.
+        tail=re.sub(r'-g\s+["\']?\s*daemon\s+on\s*;\s*master_process\s+on\s*;\s*["\']?\s*','',tail).strip()
+        if tail=='-s reload': return
+    if os.path.realpath(path) in ('/usr/bin/kill','/bin/kill') and re.match(r'^(?:-s\s+HUP|-HUP)\s+["\']?\$[{]?MAINPID[}]?["\']?$',tail): return
+    fail('Nonstandard nginx ExecReload; manual integration required')
+
 def validate_nginx_runtime():
     # A panel can ship another Nginx binary or use a custom -c/-p. Never
     # validate one configuration and reload a different running instance.
@@ -684,6 +716,7 @@ def validate_nginx_runtime():
     if re.search(r'(?:^|\s)-g(?:\s|$)',cmd):
         extra=re.split(r'(?:^|\s)-g\s+',cmd,1)[-1].strip().strip('"\'')
         if re.sub(r'\b(?:daemon|master_process)\s+(?:on|off)\s*;','',extra).strip(): fail('Custom nginx global directives; manual review required')
+    validate_reload_command(required(['systemctl','show','-p','ExecReload','nginx'],5),binary)
     return pid
 
 def nginx_dump():
@@ -739,6 +772,8 @@ def global_http_slot(dump,domain):
     if stack or words: fail('Invalid nginx main configuration')
     all_patterns=[]
     for _,section in docs: all_patterns.extend(nginx_server_blocks(section)[1])
+    if any(not os.path.isabs(x) and any(c in x for c in '*?[') for x in all_patterns):
+        fail('Relative wildcard include may overlap managed configuration; manual review required')
     for root in GLOBAL_ROOTS:
         pattern=root+'/*.conf'
         if http.count(pattern)!=1: continue
@@ -1602,6 +1637,7 @@ def show_plan(result,crawlers,plan):
         print('Earlier sampled p90 requests/min:',g['baseline_rpm'],'sampled minutes:',g['baseline_minutes'])
         print('Earlier traffic is not a trusted normal baseline. Suggested rate is not verified capacity.')
         print('Risk: legitimate matching traffic shares the same bucket. A logged address may not equal nginx remote_addr; observe first.')
+        if g.get('peer'): print('Source selector is not a verified end user or ban target; shared NAT/proxy users may match.')
         print('Known sensitive query parameters are excluded.')
     if PROXY_IP:
         print('PROXY SCOPE: exact effective server/host, logged address, UA and GET/HEAD PHP endpoint; one shared bucket. No proxy IP block or real-IP trust changes.')
@@ -1651,11 +1687,13 @@ def apply(domain,profiles,crawlers,expected=None,evidence=None):
         shared_path,shared_body=shared_settings(record['mode'])
         record['shared']=[shared_path,decode(shared_body)]
         record['files']=[entry for entry in record['files'] if entry[0]!=shared_path]
-    created=[]; reload_attempted=False
-    with cleanup_signals(): atomic_new(path,json.dumps(record).encode('ascii'),0o600)
+    created=[]; reload_attempted=False; journal_created=False
     try:
+        with defer_interrupt():
+            atomic_new(path,json.dumps(record).encode('ascii'),0o600)
+            journal_created=True
         for p,body in files:
-            with cleanup_signals():
+            with defer_interrupt():
                 atomic_new(p,body); created.append((p,body))
         if BACKEND=='apache':
             _,_,docs=apache_snapshot(); loaded=set(p for p,_ in docs)
@@ -1675,13 +1713,15 @@ def apply(domain,profiles,crawlers,expected=None,evidence=None):
             after=http_probe(domain,listener,'Mozilla/5.0','/'); print('AFTER',listener,after)
             if before[listener][0] in '23' and after[0] not in '23': fail('Normal probe regressed; reverting')
             if after[0] not in '23': print('WARNING: normal visitor health not confirmed; inspect overload and application.')
-        with cleanup_signals(): finish_manifest(path,record)
+        with defer_interrupt(): finish_manifest(path,record)
     except (Exception, KeyboardInterrupt):
         with cleanup_signals():
             RUN_RESULT='Применение прервано; журнал сохранён до подтверждения отката.'
             rollback_files(created)
             if reload_attempted: backend_reload(BACKEND)
-            os.unlink(path); RUN_RESULT='Применение не удалось; изменения откачены.'
+            if journal_created:
+                os.unlink(path); fsync_directory(STATE)
+            RUN_RESULT='Применение не удалось; изменения откачены.'
             print('Changes rolled back.',file=sys.stderr)
         raise
     RUN_RESULT=('Наблюдение установлено (без отклонения запросов): ' if OBSERVE else 'Защита ПРИМЕНЕНА, проверка и reload выполнены: ')+domain

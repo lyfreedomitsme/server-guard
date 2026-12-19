@@ -16,7 +16,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with self.server.lock: self.server.hits[route]+=1
         self.send_response(200); self.send_header('Content-Length','2'); self.end_headers(); self.wfile.write(b'ok')
     def log_message(self,*args): pass
-def scenario(active):
+def scenario(active,peer_case=False):
     with tempfile.TemporaryDirectory() as td:
         p=pathlib.Path(td)
         backend=Server(('127.0.0.1',0),Handler)
@@ -24,18 +24,18 @@ def scenario(active):
         thread=threading.Thread(target=backend.serve_forever); thread.daemon=True; thread.start()
         sock=socket.socket(); sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]; sock.close()
         scope.update(POLICY='rate',RATE=2,OBSERVE=False)
-        files=scope['behavior_config_files']('example.test',[{'kind':'route','route':'/index.php'}],[(str(p/'snippet.conf'),('127.0.0.1',port))],[])
+        files=scope['behavior_config_files']('example.test',[{'kind':'route','route':'/index.php','peer':'127.0.0.1' if peer_case else None}],[(str(p/'snippet.conf'),('127.0.0.1',port))],[])
         (p/'map.conf').write_bytes(files[0][1] if active else b'')
         (p/'snippet.conf').write_bytes(files[1][1] if active else b'')
         (p/'nginx.conf').write_text('pid '+td+'/nginx.pid; error_log '+td+'/error.log; events { worker_connections 512; } http { access_log off; include '+td+'/map.conf; server { listen 127.0.0.1:'+str(port)+'; server_name example.test; include '+td+'/snippet.conf; location / { proxy_pass http://127.0.0.1:'+str(backend.server_port)+'; } } }')
         args=[binary,'-p',td+'/', '-c',str(p/'nginx.conf')]
         proc=None
-        def request(path,i):
+        def request(path,i,source='127.0.0.1'):
             start=time.perf_counter()
-            c=http.client.HTTPConnection('127.0.0.1',port,timeout=10)
+            c=http.client.HTTPConnection('127.0.0.1',port,timeout=10,source_address=(source,0))
             try:
                 c.request('GET',path+'?i='+str(i),headers={'Host':'example.test','User-Agent':'synthetic/'+str(i)})
-                r=c.getresponse(); r.read(); return path,r.status,(time.perf_counter()-start)*1000
+                r=c.getresponse(); r.read(); return path,r.status,(time.perf_counter()-start)*1000,source
             finally: c.close()
         try:
             subprocess.check_call(args+['-t'])
@@ -51,21 +51,24 @@ def scenario(active):
                 workload.append(('/index.php',i))
                 if i%4==0: workload.append(('/normal.php',i))
                 if i%12==0: workload.append(('/login.php',i))
+                if peer_case and i%6==0: workload.append(('/index.php',i,'127.0.0.2'))
             begin=time.perf_counter()
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                 results=list(pool.map(lambda x:request(*x),workload))
             elapsed=time.perf_counter()-begin
-            counts=collections.Counter((path,status) for path,status,_ in results)
-            lat=sorted(ms for _,_,ms in results)
+            counts=collections.Counter((path,status) for path,status,_,source in results if source=='127.0.0.1')
+            same_route=collections.Counter(status for path,status,_,source in results if source=='127.0.0.2')
+            lat=sorted(ms for _,_,ms,_ in results)
             assert counts[('/normal.php',200)]==30
             assert counts[('/login.php',200)]==10
             assert counts[('/index.php',200)]+counts[('/index.php',429)]==120
-            assert backend.hits['/index.php']==counts[('/index.php',200)]
+            assert backend.hits['/index.php']==counts[('/index.php',200)]+same_route[200]
+            if peer_case: assert same_route=={200:20},same_route
             if active: assert counts[('/index.php',429)]>0
             else: assert counts[('/index.php',200)]==120
             proc.terminate(); proc.wait(timeout=5); proc=None
             after=resource.getrusage(resource.RUSAGE_CHILDREN)
-            return {'mode':'rate' if active else 'baseline','requests':len(results),'backend_flood_hits':backend.hits['/index.php'],'normal_hits':backend.hits['/normal.php'],'login_hits':backend.hits['/login.php'],'http429':counts[('/index.php',429)],'elapsed_s':round(elapsed,3),'p95_client_ms':round(lat[int(.95*(len(lat)-1))],2),'nginx_child_cpu_s':round(after.ru_utime+after.ru_stime-before.ru_utime-before.ru_stime,4)}
+            return {'mode':'rate' if active else 'baseline','requests':len(results),'backend_flood_hits':counts[('/index.php',200)],'same_route_other_source_200':same_route[200],'normal_hits':backend.hits['/normal.php'],'login_hits':backend.hits['/login.php'],'http429':counts[('/index.php',429)],'elapsed_s':round(elapsed,3),'p95_client_ms':round(lat[int(.95*(len(lat)-1))],2),'nginx_child_cpu_s':round(after.ru_utime+after.ru_stime-before.ru_utime-before.ru_stime,4)}
         finally:
             if proc is not None:
                 proc.terminate(); proc.wait(timeout=5)
@@ -74,3 +77,8 @@ a,b=scenario(False),scenario(True)
 print('ISOLATED_BASELINE',json.dumps(a,sort_keys=True))
 print('ISOLATED_PROTECTED',json.dumps(b,sort_keys=True))
 print('BACKEND_FLOOD_REDUCTION_PCT',round(100*(a['backend_flood_hits']-b['backend_flood_hits'])/a['backend_flood_hits'],2))
+
+pa,pb=scenario(False,True),scenario(True,True)
+print('PEER_BASELINE',json.dumps(pa,sort_keys=True))
+print('PEER_PROTECTED',json.dumps(pb,sort_keys=True))
+print('PEER_BACKEND_FLOOD_REDUCTION_PCT',round(100*(pa['backend_flood_hits']-pb['backend_flood_hits'])/pa['backend_flood_hits'],2))

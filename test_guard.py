@@ -13,6 +13,49 @@ def line(ip, ua=UA,path='/viewforum.php?token=hidden',status='200',stamp=STAMP):
 class Tests(unittest.TestCase):
     def setUp(self):
         scope.update(BACKEND='nginx',POLICY='block',RATE=5,ALLOW=[],TTL=0,EXTRA_INCLUDE=None,EXTRA_LOG=None,VERIFY_DNS=False,CF_CHECK=False,EXTERNAL_EXPIRY=False,WORDPRESS=False,OBSERVE=False,HISTORY=None,AUTO_SCAN=False,VERBOSE=True,PROXY_IP=None,QUICK=False,SCAN_SECONDS=20,SCAN_PARTIAL=False,MENU_HINTS=[])
+    def test_deferred_signal_enters_rollback(self):
+        import signal
+        previous=signal.getsignal(signal.SIGTERM)
+        seen=[]
+        with self.assertRaises(KeyboardInterrupt):
+            with scope['defer_interrupt']():
+                os.kill(os.getpid(),signal.SIGTERM)
+                seen.append('critical section completed')
+        self.assertEqual(seen,['critical section completed'])
+        self.assertEqual(signal.getsignal(signal.SIGTERM),previous)
+    def test_reload_command_allow_only_conventional_actions(self):
+        def info(path,tail):
+            return 'ExecReload={ path='+path+' ; argv[]='+path+' '+tail+' ; ignore_errors=no ; start_time=[n/a] ; }'
+        binary='/usr/sbin/nginx'
+        scope['validate_reload_command'](info(binary,'-s reload'),binary)
+        scope['validate_reload_command'](info(binary,'-g daemon on; master_process on; -s reload'),binary)
+        scope['validate_reload_command'](info('/bin/kill','-s HUP $MAINPID'),binary)
+        for path,tail in [('/bin/sh','-c reboot'),(binary,'-s stop'),(binary,'-c /tmp/other.conf -s reload'),('/bin/kill','-9 $MAINPID')]:
+            with self.assertRaises(scope['GuardError']): scope['validate_reload_command'](info(path,tail),binary)
+    def test_failed_rollback_reload_keeps_removed_files_and_journal(self):
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            p=pathlib.Path(td); conf=p/'managed.conf'; journal=p/'example.test.json'
+            conf.write_bytes(b'owned')
+            journal.write_text(json.dumps({'domain':'example.test','backend':'nginx','phase':'active','files':[[str(conf),'owned']]})); journal.chmod(0o600)
+            def reload_fail(backend): scope['fail']('injected reload failure')
+            with patch.dict(scope,{'STATE':td,'trusted_dir':lambda p:None,'backend_test':lambda b:'nginx','backend_reload':reload_fail}):
+                with self.assertRaises(scope['GuardError']): scope['rollback']('example.test')
+                self.assertFalse(conf.exists()); self.assertTrue(journal.exists())
+                with patch.dict(scope,{'backend_reload':lambda b:None}): scope['rollback']('example.test')
+                self.assertFalse(conf.exists()); self.assertFalse(journal.exists())
+    def test_partial_apply_write_failure_rolls_back(self):
+        with tempfile.TemporaryDirectory() as td:
+            p=pathlib.Path(td); one=str(p/'first.conf'); two=str(p/'second.conf'); journal=p/'example.test.json'
+            files=[(one,b'first'),(two,b'second')]
+            real_atomic=scope['atomic_new']
+            def inject(path,data,mode=0o644):
+                if path==two: raise OSError('injected write failure')
+                real_atomic(path,data,mode)
+            plan=('hash',[(one,('127.0.0.1',80))],files)
+            with patch.dict(scope,{'STATE':td,'trusted_dir':lambda p:None,'preflight':lambda *a:plan,'atomic_new':inject,'http_probe':lambda *a:'200 0.1','cpu':lambda:None,'backend_reload':lambda *a:self.fail('reload before all writes')}):
+                with self.assertRaises(OSError): scope['apply']('example.test',[{'ua':UA,'route':'/viewforum.php'}],[])
+            self.assertFalse(os.path.exists(one)); self.assertFalse(os.path.exists(two)); self.assertFalse(journal.exists())
     def test_behavior_high_volume_single_source_without_5xx(self):
         rows=[]
         for m in range(-5,0):
