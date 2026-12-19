@@ -1,3 +1,9 @@
+# Server Guard 0.12.0 — behavioral detection and measured rollout
+
+No installed agent, package changes, SSH or firewall changes. The main 1/2/3/0 menu is unchanged. The additional detector considers complete five-minute UTC buckets and exact public PHP GET/HEAD routes, volume, concentration, client diversity, 5xx/499, and earlier sampled traffic. Source IP and UA are evidence only, not attribution. When a narrow legacy signature is available it takes precedence. Otherwise a single route-wide cap can be proposed, with separate observation/enforcement selection and explicit confirmation. No auto-approval for broad route policies; an explicit rate is required for enforcement. A route-wide cap also affects legitimate users of that route. Earlier sampled p90 is a heuristic, not verified normal capacity. No background adaptation or permanent agent.
+
+`python3 benchmark_guard.py` runs deterministic synthetic log fixtures offline. It measures analysis time and process high-water RSS, not server-wide CPU savings or competitor performance. The regression suite also checks real isolated Nginx behavior. Real hosting-panel integration, legitimate traffic replay, mixed attack cases, and comparative load tests remain release gates for v1.0. No production service is touched in CI.
+
 # Server Guard 0.11.1 — главное меню
 
 Одна команда, без установки агента и пакетов:

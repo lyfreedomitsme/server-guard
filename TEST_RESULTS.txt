@@ -1,3 +1,5 @@
+0.12.0: behavioral detector and offline benchmark added; verify current CI results before release.
+
 0.11.1: final menu and safety regression tests; check GitHub Actions for this revision. First audit revision passed all six CI jobs: https://github.com/lyfreedomitsme/server-guard/actions/runs/50488995953
 
 0.11.0: unified interactive menu and default quick scan; verify final commit in GitHub Actions before release.

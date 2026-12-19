@@ -13,6 +13,56 @@ def line(ip, ua=UA,path='/viewforum.php?token=hidden',status='200',stamp=STAMP):
 class Tests(unittest.TestCase):
     def setUp(self):
         scope.update(BACKEND='nginx',POLICY='block',RATE=5,ALLOW=[],TTL=0,EXTRA_INCLUDE=None,EXTRA_LOG=None,VERIFY_DNS=False,CF_CHECK=False,EXTERNAL_EXPIRY=False,WORDPRESS=False,OBSERVE=False,HISTORY=None,AUTO_SCAN=False,VERBOSE=True,PROXY_IP=None,QUICK=False,SCAN_SECONDS=20,SCAN_PARTIAL=False,MENU_HINTS=[])
+    def test_behavior_rotating_clients_and_prior_traffic(self):
+        def stamp(minute): return time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime((NOW//60+minute)*60+10))
+        rows=[]
+        for m in range(-20,-5):
+            rows.extend(line('192.0.2.1',path='/index.php',stamp=stamp(m)) for _ in range(10))
+        for m in range(-5,0):
+            rows.extend(line('192.0.2.%d'%(1+i%200),'Agent/%d'%i,path='/index.php',status='503' if i%5==0 else '200',stamp=stamp(m)) for i in range(180))
+            rows.extend(line('192.0.2.1',path='/admin/index.php',stamp=stamp(m)) for _ in range(200))
+        got=scope['behavioral_candidates'](rows,NOW)
+        self.assertEqual(len(got),1); self.assertEqual(got[0]['route'],'/index.php')
+        self.assertEqual(got[0]['requests'],900)
+        self.assertEqual(got[0]['baseline_rpm'],10)
+        self.assertEqual(got[0]['suggested_rate'],2)
+    def test_behavior_single_logged_source_and_exclusions(self):
+        rows=[]
+        for m in range(-5,0):
+            stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime((NOW//60+m)*60+10))
+            rows.extend(line('192.0.2.10','client/%d'%i,path='/forum.php',status='503',stamp=stamp) for i in range(180))
+            rows.extend(line('192.0.2.10',path='/login.php',stamp=stamp) for _ in range(200))
+            rows.extend(line('192.0.2.10',path='/api/foo.php',stamp=stamp) for _ in range(200))
+        got=scope['behavioral_candidates'](rows,NOW)
+        self.assertEqual([x['route'] for x in got],['/forum.php'])
+        self.assertEqual(got[0]['ips'],1); self.assertIsNone(got[0]['baseline_rpm'])
+        self.assertFalse(scope['behavioral_candidates']([line('192.0.2.10',path='/forum.php')]*900,NOW))
+    def test_behavior_route_policy_live_nginx(self):
+        if not pathlib.Path('/usr/sbin/nginx').exists(): self.skipTest('nginx missing')
+        for observe in (False,True):
+            with tempfile.TemporaryDirectory() as td:
+                p=pathlib.Path(td); (p/'www').mkdir()
+                for name in ('index.php','other.php','login.php'): (p/'www'/name).write_text('ok')
+                sock=socket.socket(); sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]; sock.close()
+                with patch.dict(scope,{'POLICY':'rate','RATE':1,'OBSERVE':observe}):
+                    files=scope['behavior_config_files']('example.test',[{'kind':'route','route':'/index.php'}],[(str(p/'snippet.conf'),('127.0.0.1',port))],[])
+                (p/'map.conf').write_bytes(files[0][1]); (p/'snippet.conf').write_bytes(files[1][1])
+                loc=' location / { root '+td+'/www; } '
+                (p/'nginx.conf').write_text('pid '+td+'/nginx.pid; error_log '+td+'/error.log; events {} http { access_log off; include '+td+'/map.conf; server { listen 127.0.0.1:'+str(port)+'; server_name example.test; include '+td+'/snippet.conf; '+loc+' } server { listen 127.0.0.1:'+str(port)+'; server_name other.test; '+loc+' } }')
+                args=['/usr/sbin/nginx','-p',td+'/', '-c',str(p/'nginx.conf')]
+                subprocess.check_call(args+['-t']); proc=subprocess.Popen(args+['-g','daemon off; master_process off;'])
+                try:
+                    time.sleep(.2)
+                    def req(host,path,ua):
+                        return subprocess.check_output(['curl','-q','--noproxy','*','-s','-o','/dev/null','-w','%{http_code}','-H','Host: '+host,'-A',ua,'http://127.0.0.1:%d%s'%(port,path)]).decode()
+                    codes=[req('example.test','/index.php?i='+str(i),'agent/'+str(i)) for i in range(12)]
+                    if observe: self.assertEqual(set(codes),{'200'})
+                    else: self.assertIn('429',codes)
+                    self.assertIn('200',codes)
+                    self.assertEqual(req('example.test','/other.php','agent/1'),'200')
+                    self.assertEqual(req('example.test','/login.php','agent/1'),'200')
+                    self.assertEqual(req('other.test','/index.php','agent/1'),'200')
+                finally: proc.terminate(); proc.wait(timeout=5)
     def test_startup_exit_does_not_scan_or_write(self):
         for choice in ('','0'):
             with patch.object(scope['sys'],'argv',['guard']), patch.dict(scope,{'tty_choice':lambda p:choice,'inspect':lambda d:self.fail('scan before choice'),'detect_backend':lambda:self.fail('probe before choice'),'state_setup':lambda:self.fail('write')}):

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Server Guard 0.11.1 — Linux / Bash 4.2+ / Python 2.7 or 3
+# Server Guard 0.12.0 — Linux / Bash 4.2+ / Python 2.7 or 3
 set -o pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C PYTHONIOENCODING=utf-8
 cd / || exit 1
@@ -13,7 +13,7 @@ exec /usr/bin/env -i PATH="$PATH" LC_ALL=C PYTHONIOENCODING=utf-8 "$PY" -s -B - 
 from __future__ import print_function
 import argparse, calendar, collections, datetime, errno, fcntl, glob, hashlib
 import json, os, re, stat, subprocess, sys, tempfile, time, socket, fnmatch, signal, contextlib, select
-VERSION = '0.11.1'
+VERSION = '0.12.0'
 BACKEND = 'nginx'
 POLICY = 'block'
 RATE = 5
@@ -274,6 +274,66 @@ def proxy_candidates(lines, now):
                              'ips':1,'peak':peak,'errors':0,'proxy':PROXY_IP})
     return sorted(selected,key=lambda g:(-g['requests'],g['ua'],g['route']))[:8]
 
+def behavioral_candidates(lines,now):
+    # IPs and UAs are evidence, not attribution. Never derive firewall rules.
+    end=now//60
+    current=set(range(end-5,end))
+    previous=set(range(end-20,end-5))
+    all_minutes=collections.Counter(); by_route={}; cache={}
+    for line in lines:
+        if len(line)>MAX_LOG_LINE: continue
+        m=LOG.match(line)
+        if not m: continue
+        ip,stamp,method,raw,code,ua=m.groups()
+        if not ip_bytes(ip): continue
+        if stamp not in cache: cache[stamp]=timestamp(stamp)
+        ts=cache[stamp]
+        if ts is None: continue
+        minute=ts//60
+        if minute not in current and minute not in previous: continue
+        all_minutes[minute]+=1
+        path=raw.split('?',1)[0]
+        if method not in ('GET','HEAD') or not ROUTE.match(path) or protected_path(raw): continue
+        if not (code.startswith(('2','5')) or code=='499'): continue
+        g=by_route.setdefault(path,{'live':collections.Counter(),'prior':collections.Counter(),'ip':collections.Counter(),'ua':set(),'errors':0,'aborts':0})
+        if minute in previous:
+            g['prior'][minute]+=1; continue
+        g['live'][minute]+=1; g['ip'][ip]+=1
+        g['ua'].add(ua[:256])
+        g['errors']+=int(code.startswith('5')); g['aborts']+=int(code=='499')
+    # First sampled minute can be truncated by tail; do not use as reference.
+    first=min(all_minutes) if all_minutes else end
+    baseline_minutes=sorted(m for m in previous if m>first and all_minutes[m]>0)
+    total=sum(all_minutes[m] for m in current)
+    out=[]
+    for path,g in by_route.items():
+        n=sum(g['live'].values())
+        if n<240 or len(g['live'])<2: continue
+        peak=max(g['live'].values())
+        if peak<120: continue
+        concentration=max(g['ip'].values())*1.0/n
+        agents=len(g['ua']); ips=len(g['ip'])
+        score=2; reasons=['sustained volume']
+        if n*3>=total: score+=1; reasons.append('route concentration')
+        if concentration>=.75: score+=1; reasons.append('logged source concentration (may be proxy)')
+        if agents>=20 and ips>=20: score+=1; reasons.append('diverse clients (not proof of attack)')
+        if (g['errors']+g['aborts'])*10>=n: score+=2; reasons.append('5xx/499 pressure')
+        reference=None
+        if len(baseline_minutes)>=10:
+            values=sorted(g['prior'][m] for m in baseline_minutes)
+            reference=values[int((len(values)-1)*.9)]
+            if peak>=max(120,reference*4): score+=2; reasons.append('spike versus earlier sampled minutes')
+        if score<5: continue
+        proposed=max(2,min(100,int((reference*1.5+59)//60))) if reference is not None else max(2,min(100,int((peak+119)//120)))
+        out.append({'kind':'route','route':path,'ua':'any (route-wide)','requests':n,'dynamic':n,
+                    'ips':ips,'peak':peak,'errors':g['errors'],'aborts':g['aborts'],'agents':agents,
+                    'score':score,'reasons':reasons,'baseline_minutes':len(baseline_minutes),
+                    'baseline_rpm':reference,'suggested_rate':proposed})
+    return sorted(out,key=lambda g:(-g['score'],-g['requests'],g['route']))[:5]
+
+def is_behavior(profiles):
+    return any(g.get('kind')=='route' for g in profiles)
+
 def analyze(lines, now):
     total=0; dynamic=0; rejected=0; groups={}; named={}; codes=collections.Counter(); routes=collections.Counter(); cache={}; search_ips=collections.Counter(); hot_ips=collections.Counter(); methods=collections.Counter(); minute_codes=collections.Counter(); wp_routes=collections.Counter(); all_ips=collections.Counter(); all_routes=collections.Counter(); ip_minutes=collections.Counter(); route_minutes=collections.Counter(); method_minutes=collections.Counter(); ip_peaks={}; route_peaks={}; method_peaks={}; wp_hint=False; agent_counts=collections.Counter(); blank_agents=0
     start,end=HISTORY if HISTORY else (now-WINDOW,now+5)
@@ -439,6 +499,13 @@ def inspect(domain):
         try:
             lines=history_lines(p) if HISTORY else sample_file(p)
             result=analyze(lines,now)
+            if AUTO_SCAN and not HISTORY and BACKEND=='nginx' and POLICY=='rate' and not PROXY_IP and not ALLOW:
+                behavior=behavioral_candidates(lines,now)
+                result['behavior']=behavior
+                for g in behavior:
+                    print('  BEHAVIOR:',g['route'],'score='+str(g['score']),'requests='+str(g['requests']),'peak/min='+str(g['peak']),'ips='+str(g['ips']),'UA_count='+str(g['agents']),'baseline/min='+str(g['baseline_rpm']),'signals='+', '.join(g['reasons']))
+                if behavior and not result['selected'] and not result['crawlers']:
+                    result['selected']=[behavior[0]]
             if PROXY_IP:
                 result['selected']=proxy_candidates(lines,now)
                 result['crawlers']=[]
@@ -789,7 +856,25 @@ def shared_rate_plan(dump,domain):
     if RATE_DIRECTIVE.search(dump) and not seen: fail('Unrecognized existing rate configuration')
     return [] if inventory else [(path,body)]
 
+def behavior_config_files(domain,profiles,targets,crawlers):
+    if (len(profiles)!=1 or profiles[0].get('kind')!='route' or POLICY!='rate'
+            or BACKEND!='nginx' or crawlers or PROXY_IP or ALLOW or not valid_domain(domain)):
+        fail('Route-wide candidate requires one exact route, Nginx rate, no mixed profiles or allowlist')
+    route=profiles[0]['route']
+    if not ROUTE.match(route) or protected_path(route): fail('Unsafe route')
+    tag='sg_'+hashlib.sha256(domain.encode('ascii')).hexdigest()[:16]
+    host=domain.replace('.','[.]')
+    rows=['# Managed by Server Guard '+VERSION,
+          'map "$server_name:$host:$request_method:$request_uri" $'+tag+'_key {',
+          '    default "";',
+          '    "~^(?:www[.])?'+host+':(?:www[.])?'+host+':(?:GET|HEAD):'+route.replace('.','[.]')+'(?:[?].*)?$" flood;',
+          '}','limit_req_zone $'+tag+'_key zone='+tag+'_zone:1m rate='+str(RATE)+'r/s;']
+    files=[(os.path.join(GLOBAL,'server-guard-'+tag[3:]+'.conf'),('\n'.join(rows)+'\n').encode('ascii'))]
+    files.extend((p,('\n'.join(rate_snippet(tag))+'\n').encode('ascii')) for p in sorted(set(x[0] for x in targets)))
+    return files
+
 def config_files(domain, profiles, targets, crawlers=()):
+    if is_behavior(profiles): return behavior_config_files(domain,profiles,targets,crawlers)
     key=hashlib.sha256(domain.encode('ascii')).hexdigest()[:16]
     tag='sg_'+key; global_path=os.path.join(GLOBAL,'server-guard-'+key+'.conf')
     # Regex entries bypass map hash size issues on old Nginx.
@@ -1292,7 +1377,14 @@ def interactive_menu(domain,candidates,proxy_allowed,action=None):
         print('%d) %s | совпавших запросов: %d'%(i,item['domain'],score))
     index=0 if len(available)==1 else choose_number('Номер сайта (Enter = отмена): ',len(available))
     if index is None: return None
-    return available[index][1]
+    selected=available[index][1]
+    if is_behavior(selected['selected']) and not OBSERVE:
+        print('Новый профиль: общий лимит на конкретный PHP-маршрут, включая обычных посетителей.')
+        print('1) Наблюдение (рекомендуется), 2) Активное ограничение, 0) Отмена')
+        choice=tty_choice('Режим [0/1/2]: ')
+        if choice not in ('1','2'): return None
+        OBSERVE=choice=='1'
+    return selected
 
 def preflight(domain,profiles,crawlers):
     protect_target(domain,'')
@@ -1359,9 +1451,16 @@ def show_plan(result,crawlers,plan):
     print('Actions after approval: verify configuration again, create managed files, test and reload '+BACKEND+', probe responses, compare CPU, rollback on failed checks.')
     print('POLICY:',POLICY,'shared matched-profile rate='+str(RATE)+'r/s' if POLICY=='rate' else 'HTTP 403','allowlist='+','.join(ALLOW),'ttl='+str(TTL)+'s')
     if TTL: print('Expiry: timer checked before apply; with --external-expiry operator must run --monitor --expire or --expire-only. Rules remain until cleanup succeeds.')
-    print('Scope: one vhost; browser signatures on classified dynamic routes; crawlers '+('on classified public routes' if WORDPRESS else 'on that vhost')+'. Rollback: --rollback '+result['domain'])
+    print('Scope: one vhost; '+('one exact route, all matching visitors' if is_behavior(result['selected']) else 'browser signatures and selected crawlers')+'. Rollback: --rollback '+result['domain'])
     if not PROXY_IP:
         for g in result['selected']: print('  MATCH',g.get('route','/'),'requests='+str(g.get('requests',0)),'UA='+g['ua'])
+    if is_behavior(result['selected']):
+        g=result['selected'][0]
+        print('ROUTE-WIDE: exact PHP route, GET/HEAD, all visitors regardless of IP/UA. No IP ban.')
+        print('Evidence:',', '.join(g['reasons']),'score='+str(g['score']))
+        print('Earlier sampled p90 requests/min:',g['baseline_rpm'],'sampled minutes:',g['baseline_minutes'])
+        print('Earlier traffic is not a trusted normal baseline. Suggested rate is not verified capacity.')
+        print('Risk: legitimate traffic on this route shares the same bucket; observe first when possible.')
     if PROXY_IP:
         print('PROXY SCOPE: exact effective server/host, logged address, UA and GET/HEAD PHP endpoint; one shared bucket. No proxy IP block or real-IP trust changes.')
         print('Ordinary users with matching signatures can be rate limited. Origin probe does not validate traffic through the proxy.')
@@ -1497,6 +1596,7 @@ def verify_search(provider,ip):
     except (GuardError,OSError): return 'unverified-resolver'
 
 def adaptive_rate(result):
+    if is_behavior(result['selected']): return result['selected'][0]['suggested_rate']
     peak=sum(g.get('peak',0) for g in result['selected']+result.get('crawlers',[]))
     return max(2,min(20,int((peak+299)//300)))
 
@@ -1723,6 +1823,13 @@ def main():
     elif result is None: result=candidates[0][1] if candidates else {'domain':domain,'selected':[],'crawlers':[]}
     crawlers=KNOWN_CRAWLERS if args.block_crawlers else [g['name'] for g in result['crawlers']]
     if args.rate is None: RATE=adaptive_rate(result)
+    if is_behavior(result['selected']):
+        if args.yes: fail('Route-wide policy cannot be auto-approved; use interactive confirmation')
+        if not report_only and not OBSERVE and args.rate is None:
+            value=tty_choice('Общий лимит маршрута 1-100 запросов/сек (предложение %d; Enter = отмена): '%RATE)
+            if not value.isdigit() or len(value)>3 or not 1<=int(value)<=100:
+                print('Отменено.'); return
+            RATE=int(value)
     if interactive and PROXY_IP and not OBSERVE and args.rate is None:
         print('Лимит общий для совпавших запросов, не для каждого посетителя. Возможны ложные срабатывания.')
         value=tty_choice('Введите лимит 1-100 запросов/сек (предложение %d; Enter = отмена): '%RATE)
