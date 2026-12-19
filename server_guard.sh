@@ -528,6 +528,10 @@ def behavioral_candidates(lines,now,deadline=None,diagnostics=None,group_sources
 def is_behavior(profiles):
     return any(g.get('kind')=='route' for g in profiles)
 
+def select_route(result,profile):
+    # Keep before/after metrics tied to the exact route that was reviewed.
+    return dict(result,selected=[profile],measurement=profile.get('measurement'))
+
 def analyze(lines, now):
     total=0; dynamic=0; rejected=0; groups={}; named={}; codes=collections.Counter(); routes=collections.Counter(); cache={}; search_ips=collections.Counter(); hot_ips=collections.Counter(); methods=collections.Counter(); minute_codes=collections.Counter(); wp_routes=collections.Counter(); all_ips=collections.Counter(); all_routes=collections.Counter(); ip_minutes=collections.Counter(); route_minutes=collections.Counter(); method_minutes=collections.Counter(); ip_peaks={}; route_peaks={}; method_peaks={}; wp_hint=False; agent_counts=collections.Counter(); blank_agents=0
     start,end=HISTORY if HISTORY else (now-WINDOW,now+5)
@@ -718,8 +722,9 @@ def inspect(domain,group_sources=False):
                 for g in behavior:
                     print('  BEHAVIOR:',g['route'],'score='+str(g['score']),'requests='+str(g['requests']),('peak/5s=' if g['early'] else 'peak/min=')+str(g['peak']),'ips='+str(g['ips']),'UA_count='+str(g['agents']),'baseline/min='+str(g['baseline_rpm']),'signals='+', '.join(g['reasons']))
                 if behavior and not result['selected'] and not result['crawlers']:
-                    result['selected']=[behavior[0]]
-                    result['measurement']=behavior[0].get('measurement')
+                    result=select_route(result,behavior[0])
+                    if len(behavior)>1:
+                        print('Несколько PHP-маршрутов. Число запросов не показывает затраты CPU. Сверьте пути с временем обработки и журналом PHP-FPM.')
             if PROXY_IP:
                 result['selected']=proxy_candidates(lines,now)
                 result['crawlers']=[]
@@ -1266,7 +1271,8 @@ def available_cpus():
         paths=set([root])
         for entry in entries:
             if len(entry)!=3: continue
-            if (entry[1]!='' if v2 else 'cpu' not in entry[1].split(',')): continue
+            if v2 and entry[1]: continue
+            if not v2 and 'cpu' not in entry[1].split(','): continue
             parts=entry[2].strip('/').split('/')
             if '..' in parts: continue
             path=root
@@ -1784,6 +1790,13 @@ def interactive_menu(domain,candidates,proxy_allowed,action=None):
     index=0 if len(available)==1 else choose_number('Номер сайта (Enter = отмена): ',len(available))
     if index is None: return None
     selected=available[index][1]
+    if is_behavior(selected['selected']) and len(selected.get('behavior',[]))>1:
+        routes=selected['behavior']
+        for i,g in enumerate(routes,1):
+            print('%d) %s | %d запросов | %s'%(i,g['route'],g['requests'],'15 с, только наблюдение' if g['early'] else 'завершённые минуты'))
+        index=choose_number('Номер маршрута (Enter = отмена): ',len(routes))
+        if index is None: return None
+        selected=select_route(selected,routes[index])
     if is_behavior(selected['selected']) and not OBSERVE:
         if selected['selected'][0].get('early'):
             print('Ранний сигнал. До двух завершённых минут доступно только наблюдение.')
@@ -2130,6 +2143,7 @@ def main():
     parser=argparse.ArgumentParser(description='Server Guard '+VERSION+' — bounded local HTTP flood mitigation')
     parser.add_argument('--version',action='version',version=VERSION)
     parser.add_argument('--domain',help='Limit inspection to one exact vhost')
+    parser.add_argument('--route',help='Select one exact PHP path among current behavioral candidates for --domain')
     mode=parser.add_mutually_exclusive_group(); mode.add_argument('--apply',action='store_true',help='Preview and ask before applying'); mode.add_argument('--dry-run',action='store_true',help='Report and preview only, never ask or apply'); mode.add_argument('--rollback',metavar='DOMAIN',help='Remove only managed rules for domain')
     parser.add_argument('--yes',action='store_true',help='Explicitly approve without a terminal; requires --apply')
     parser.add_argument('--block-crawlers',action='store_true',help='Also block selected named crawlers; requires --domain and --apply')
@@ -2169,6 +2183,11 @@ def main():
     PROXY_IP=args.proxy_ip; QUICK=args.quick or bool(PROXY_IP) or ((interactive or args.dry_run) and not args.deep_scan); SCAN_SECONDS=args.scan_seconds; SCAN_PARTIAL=False
     if not 5<=SCAN_SECONDS<=120: parser.error('--scan-seconds must be 5..120')
     aggregate=args.shared_route or args.shared_sources
+    if args.route is not None and (not (args.apply or args.dry_run) or not args.domain
+            or not ROUTE.match(args.route) or protected_path(args.route) or args.yes
+            or PROXY_IP or args.allow or args.php_only or args.block_crawlers
+            or args.backend=='apache' or args.policy=='block' or args.since or args.until):
+        parser.error('--route requires an exact public PHP path, --domain and --dry-run or --apply, Nginx rate only, no automatic approval')
     if aggregate and (not (args.apply or args.dry_run) or not args.domain or args.rate is None
             or args.yes or PROXY_IP or args.allow or args.php_only or args.block_crawlers
             or args.backend=='apache' or args.policy=='block' or args.since or args.until):
@@ -2264,7 +2283,7 @@ def main():
         RUN_RESULT='Новых правил нет: подходящие текущие кандидаты не обнаружены.'
         print('Нет подходящего текущего профиля защиты. Изменения не внесены.'); cpu()
         if AUTO_SCAN: print('При повторении нагрузки запустите --monitor --interval 30 (только наблюдение) или повторите анализ.')
-        return 3 if args.apply or aggregate else 0
+        return 3 if args.apply or aggregate or args.route else 0
     if result is None and len(candidates)>1:
         print('Кандидаты защиты (выберите один домен; планы не объединяются автоматически):')
         for i,(_,candidate) in enumerate(candidates,1): print('%d) %s — %d совпавших запросов'%(i,candidate['domain'],candidates[i-1][0]))
@@ -2275,6 +2294,15 @@ def main():
         if not choice.isdigit() or len(choice)>9 or not 1<=int(choice)<=len(candidates): print('Отменено.'); return 6
         result=candidates[int(choice)-1][1]
     elif result is None: result=candidates[0][1] if candidates else {'domain':domain,'selected':[],'crawlers':[]}
+    if args.route:
+        choices=[g for g in result.get('behavior',[]) if g['route']==args.route]
+        if len(choices)!=1 or not is_behavior(result['selected']) or result['crawlers']:
+            print('Маршрут отсутствует в текущем списке доступных профилей. Изменения не внесены.')
+            return 3
+        result=select_route(result,choices[0])
+    elif not interactive and is_behavior(result['selected']) and len(result.get('behavior',[]))>1:
+        print('Уточните один путь из списка BEHAVIOR с помощью --domain и --route. Изменения не внесены.')
+        return 3
     crawlers=KNOWN_CRAWLERS if args.block_crawlers else [g['name'] for g in result['crawlers']]
     if args.shared_sources and (not is_behavior(result['selected']) or not result['selected'][0].get('peers')):
         fail('--shared-sources needs 2..128 addresses with at least 30 requests in each of 3 distinct 5s intervals. No fallback to a broader rule')

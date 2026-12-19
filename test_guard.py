@@ -207,6 +207,43 @@ class Tests(unittest.TestCase):
                 self.assertIn(b'default "";',panel)
             with self.assertRaises(scope['GuardError']):
                 scope['behavior_config_files']('example.test',[dict(rule,shared_route=True)],targets,[])
+    def test_explicit_route_matches_measurement_and_never_falls_back(self):
+        paths=[dict(kind='route',route=p,measurement={'requests':n},early=False,requests=n)
+               for p,n in [('/catalog.php',7000),('/index.php',2000)]]
+        data={'domain':'example.test','selected':paths[:1],'behavior':paths,
+              'measurement':paths[0]['measurement'],'crawlers':[]}
+        plans=[]
+        args=['guard','--dry-run','--domain','example.test','--rate','2']
+        with patch.dict(scope,{'inspect':lambda d:[(7000,data)],'detect_backend':lambda:'nginx',
+                'print_platform':lambda:None,'preflight':lambda *a:('digest',[],[]),
+                'show_plan':lambda result,*a:plans.append(result),'state_setup':lambda:self.fail('write')}):
+            for extra in [[],['--route','/other.php']]:
+                with patch.object(scope['sys'],'argv',args+extra): self.assertEqual(scope['main'](),3)
+            self.assertFalse(plans)
+            with patch.object(scope['sys'],'argv',args+['--route','/index.php']):
+                self.assertIsNone(scope['main']())
+                self.assertEqual(plans[0]['selected'],paths[1:])
+                self.assertEqual(plans[0]['measurement'],{'requests':2000})
+                data['selected']=[{'ua':'other'}]
+                self.assertEqual(scope['main'](),3)
+                self.assertEqual(len(plans),1)
+    def test_route_selector_scope(self):
+        for extra in [['--route','/login.php'],['--route','/index.php?t=1'],
+                      ['--route','/index.php','--yes'],['--route','/index.php','--php-only']]:
+            with patch.object(scope['sys'],'argv',['guard','--apply','--domain','example.test']+extra),self.assertRaises(SystemExit) as exc:
+                scope['main']()
+            self.assertEqual(exc.exception.code,2)
+    def test_menu_multiple_routes(self):
+        routes=[dict(kind='route',route=p,requests=500,early=early)
+                for p,early in [('/catalog.php',False),('/index.php',True)]]
+        data={'domain':'example.test','selected':routes[:1],'behavior':routes,'measurement':{'requests':500},'crawlers':[]}
+        with patch.dict(scope,{'managed_profiles':lambda d:[],'POLICY':'rate','BACKEND':'nginx','tty_choice':lambda p:''}):
+            self.assertIsNone(scope['interactive_menu']('',[(500,data)],True,'1'))
+            scope['tty_choice']=lambda p:'2'
+            got=scope['interactive_menu']('',[(500,data)],True,'1')
+            self.assertEqual(got['selected'],routes[1:])
+            self.assertIsNone(got['measurement'])
+            self.assertTrue(scope['OBSERVE'])
     def test_shared_route_requires_explicit_choice(self):
         args=['guard','--apply','--domain','example.test','--rate','5','--shared-route']
         for argv in [args+['--yes'],args[:4]+args[6:],args+['--proxy-ip','192.0.2.1'],args+['--allow','192.0.2.1'],args[:2]+args[4:]]:
