@@ -52,6 +52,24 @@ Mixed application cost on two PHP-FPM pools
   No rate rule was installed in either high-load mixed test. The load driver
   stopped at the first sample at or above 14.25 to stay below the target of 15.
 
+Mixed replay with active protection, separate from the dry runs above
+- On two CPUs, 32 addresses used the expensive path, one visitor used it at
+  5 rps and 69 addresses used the catalog. A 63 s preparation phase used
+  cheap queries to populate the log. Then 68.4 s of expensive queries drove
+  LA1 from 1.18 to 14.27. The CLI read 222,750 lines. With --route /index.php
+  --shared-sources --rate 100, exactly the 32 load addresses were selected.
+- After the pause for application, the lab replayed the recorded source,
+  path and time slots. Baseline sent 116,046 requests (1,696.6 rps, 234
+  skipped). Replay sent 115,960 (1,695.3 rps, 86 additional skips).
+  LA1 fell from 13.13 at replay start to 4.64 at the end of 68.4 s.
+  This is a moving average across the system and includes earlier activity.
+- Load requests reaching PHP fell from 25,728 to 7,040. Nginx returned 429
+  to 18,654 of 25,694 load requests. The same-path visitor reached PHP on
+  342/342 requests in each phase, p95 83.64 versus 10.05 ms. All catalog
+  requests reached PHP (89,976 versus 89,924), p95 1.16 versus 1.53 ms.
+  Rollback succeeded. The change in per-address traffic makes this a
+  separate experiment from the 100-address active test above.
+
 The lab used an isolated systemctl adapter with real Nginx reloads. These are
 workload-specific checks. Real systemd, hosting panels, client identity behind
 proxies and production false-positive rates remain unverified. See ROADMAP.md
