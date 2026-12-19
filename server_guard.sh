@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Server Guard 0.13.0 — Linux / Bash 4.2+ / Python 2.7 or 3
+# Server Guard 0.14.0 — Linux / Bash 4.2+ / Python 2.7 or 3
 set -o pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C PYTHONIOENCODING=utf-8
 cd / || exit 1
@@ -13,7 +13,7 @@ exec /usr/bin/env -i PATH="$PATH" LC_ALL=C PYTHONIOENCODING=utf-8 "$PY" -s -B - 
 from __future__ import print_function
 import argparse, calendar, collections, datetime, errno, fcntl, glob, hashlib
 import json, os, re, stat, subprocess, sys, tempfile, time, socket, fnmatch, signal, contextlib, select
-VERSION = '0.13.0'
+VERSION = '0.14.0'
 BACKEND = 'nginx'
 POLICY = 'block'
 RATE = 5
@@ -46,7 +46,8 @@ MENU_HINTS = []
 def monotonic_now():
     return getattr(time, 'monotonic', time.time)()
 STATE = '/var/lib/server-guard'
-GLOBAL = '/etc/nginx/conf.d'
+GLOBAL_ROOTS = ('/etc/nginx/conf.d','/www/server/panel/vhost/nginx')
+GLOBAL = GLOBAL_ROOTS[0]
 MAX_FILES, MAX_BYTES, MAX_LINES, WINDOW = 40, 4*1024*1024, 10000, 300
 DOMAIN = re.compile(r'^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z', re.I)
 LOG = re.compile(r'^([0-9a-fA-F:.]+)\s+[^\[]*\[([^\]]+)\]\s+"(GET|HEAD|POST|OPTIONS|PUT|PATCH|DELETE) ([^\s"]+) HTTP/[^" ]+"\s+(\d{3})\s+\S+\s+"[^"\n]*"\s+"([^"\n]*)"')
@@ -274,7 +275,14 @@ def proxy_candidates(lines, now):
                              'ips':1,'peak':peak,'errors':0,'proxy':PROXY_IP})
     return sorted(selected,key=lambda g:(-g['requests'],g['ua'],g['route']))[:8]
 
-def route_sample(lines,now,route):
+BEHAVIOR_QUERY_PATTERN=r'[?&](?:rest_route|wc-ajax|edd-ajax|action|token|key|nonce|_wpnonce|auth|access_token|session|sessionid|sid|code|state|password|redirect_to)(?:=|&|$)'
+BEHAVIOR_QUERY_RE=re.compile(BEHAVIOR_QUERY_PATTERN,re.I)
+def behavior_query_safe(raw):
+    # Avoid authenticated/management-like query parameters; percent-encoded
+    # query names are ambiguous and intentionally out of scope.
+    query=raw.partition('?')[2]
+    return not BEHAVIOR_QUERY_RE.search(raw) and '%' not in query
+def route_sample(lines,now,route,peer=None):
     if not ROUTE.match(route) or protected_path(route): fail('Unsafe measurement route')
     end=(now//60)*60; start=end-300; cache={}; first=None; last=None
     codes=collections.Counter()
@@ -289,7 +297,7 @@ def route_sample(lines,now,route):
         if ts is None: continue
         first=ts if first is None else min(first,ts)
         last=ts if last is None else max(last,ts)
-        if start<=ts<end and method in ('GET','HEAD') and raw.split('?',1)[0]==route:
+        if start<=ts<end and method in ('GET','HEAD') and raw.split('?',1)[0]==route and behavior_query_safe(raw) and (peer is None or ip_bytes(ip)==ip_bytes(peer)):
             codes[code]+=1
     return {'start':start,'end':end,'codes':dict(codes),'requests':sum(codes.values()),
             'boundary_coverage':first is not None and first<=start and last>=end-60}
@@ -313,12 +321,13 @@ def behavioral_candidates(lines,now):
         if minute not in current and minute not in previous: continue
         all_minutes[minute]+=1
         path=raw.split('?',1)[0]
-        if method not in ('GET','HEAD') or not ROUTE.match(path) or protected_path(raw): continue
+        if method not in ('GET','HEAD') or not ROUTE.match(path) or protected_path(raw) or not behavior_query_safe(raw): continue
         if not (code.startswith(('2','5')) or code=='499'): continue
-        g=by_route.setdefault(path,{'live':collections.Counter(),'prior':collections.Counter(),'ip':collections.Counter(),'ua':set(),'errors':0,'aborts':0})
+        g=by_route.setdefault(path,{'live':collections.Counter(),'prior':collections.Counter(),'ip':collections.Counter(),'peer_minutes':collections.Counter(),'ua':set(),'errors':0,'aborts':0})
         if minute in previous:
             g['prior'][minute]+=1; continue
-        g['live'][minute]+=1; g['ip'][ip]+=1
+        parsed=ip_bytes(ip); canonical=socket.inet_ntop(parsed[0],parsed[1])
+        g['live'][minute]+=1; g['ip'][canonical]+=1; g['peer_minutes'][(canonical,minute)]+=1
         g['ua'].add(ua[:256])
         g['errors']+=int(code.startswith('5')); g['aborts']+=int(code=='499')
     # First sampled minute can be truncated by tail; do not use as reference.
@@ -331,10 +340,12 @@ def behavioral_candidates(lines,now):
         if n<240 or len(g['live'])<2: continue
         peak=max(g['live'].values())
         if peak<120: continue
-        concentration=max(g['ip'].values())*1.0/n
+        peer,peer_n=g['ip'].most_common(1)[0]
+        concentration=peer_n*1.0/n
         agents=len(g['ua']); ips=len(g['ip'])
         score=2; reasons=['sustained volume']
         if n*3>=total: score+=1; reasons.append('route concentration')
+        if n>=600 and peak>=240: score+=1; reasons.append('very high sustained route volume')
         if concentration>=.75: score+=1; reasons.append('logged source concentration (may be proxy)')
         if agents>=20 and ips>=20: score+=1; reasons.append('diverse clients (not proof of attack)')
         if (g['errors']+g['aborts'])*10>=n: score+=2; reasons.append('5xx/499 pressure')
@@ -345,8 +356,12 @@ def behavioral_candidates(lines,now):
             if peak>=max(120,reference*4): score+=2; reasons.append('spike versus earlier sampled minutes')
         if score<5: continue
         proposed=max(2,min(100,int((reference*1.5+59)//60))) if reference is not None else max(2,min(100,int((peak+119)//120)))
-        out.append({'kind':'route','route':path,'ua':'any (route-wide)','requests':n,'dynamic':n,
-                    'ips':ips,'peak':peak,'errors':g['errors'],'aborts':g['aborts'],'agents':agents,
+        narrow=concentration>=.9
+        matched=peer_n if narrow else n
+        matched_peak=max(g['peer_minutes'][(peer,m)] for m in g['live']) if narrow else peak
+        out.append({'kind':'route','route':path,'peer':peer if narrow else None,
+                    'ua':'any (exact route)','requests':matched,'dynamic':matched,'route_requests':n,
+                    'ips':ips,'peak':matched_peak,'errors':g['errors'],'aborts':g['aborts'],'agents':agents,
                     'score':score,'reasons':reasons,'baseline_minutes':len(baseline_minutes),
                     'baseline_rpm':reference,'suggested_rate':proposed})
     return sorted(out,key=lambda g:(-g['score'],-g['requests'],g['route']))[:5]
@@ -526,7 +541,7 @@ def inspect(domain):
                     print('  BEHAVIOR:',g['route'],'score='+str(g['score']),'requests='+str(g['requests']),'peak/min='+str(g['peak']),'ips='+str(g['ips']),'UA_count='+str(g['agents']),'baseline/min='+str(g['baseline_rpm']),'signals='+', '.join(g['reasons']))
                 if behavior and not result['selected'] and not result['crawlers']:
                     result['selected']=[behavior[0]]
-                    result['measurement']=route_sample(lines,now,behavior[0]['route'])
+                    result['measurement']=route_sample(lines,now,behavior[0]['route'],behavior[0].get('peer'))
             if PROXY_IP:
                 result['selected']=proxy_candidates(lines,now)
                 result['crawlers']=[]
@@ -642,6 +657,8 @@ def finish_manifest(path,record):
     st=os.lstat(path)
     if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_mode & 0o077 or read_bytes(path)!=old: fail('Pending transaction journal changed')
     committed=dict(record); committed['phase']='active'
+    if 'measurement' in committed:
+        committed['measurement']=dict(committed['measurement']); committed['measurement']['recorded_at']=int(time.time())
     fd,tmp=tempfile.mkstemp(prefix='.sg-state-',dir=parent)
     try:
         with os.fdopen(fd,'wb') as f:
@@ -649,6 +666,25 @@ def finish_manifest(path,record):
         os.rename(tmp,path); fsync_directory(parent)
     finally:
         if os.path.lexists(tmp): os.unlink(tmp)
+
+def validate_nginx_runtime():
+    # A panel can ship another Nginx binary or use a custom -c/-p. Never
+    # validate one configuration and reload a different running instance.
+    info=required(['systemctl','show','-p','MainPID','nginx'],5)
+    m=re.match(r'^MainPID=([1-9][0-9]*)$',info.strip())
+    if not m: fail('Cannot confirm running nginx master PID')
+    pid=m.group(1)
+    binary=next((os.path.realpath(os.path.join(p,'nginx')) for p in os.environ.get('PATH','').split(':')
+                 if p.startswith('/') and os.path.isfile(os.path.join(p,'nginx')) and os.access(os.path.join(p,'nginx'),os.X_OK)),None)
+    actual=os.readlink('/proc/'+pid+'/exe')
+    if not binary or actual!=binary: fail('Running nginx executable differs from PATH nginx; no changes')
+    cmd=decode(read_bytes('/proc/'+pid+'/cmdline',65536)).replace('\x00',' ').strip()
+    if 'nginx: master process' not in cmd or re.search(r'(?:^|\s)-[cp](?:\s|\S|$)',cmd):
+        fail('Custom nginx master configuration/prefix cannot be confirmed')
+    if re.search(r'(?:^|\s)-g(?:\s|$)',cmd):
+        extra=re.split(r'(?:^|\s)-g\s+',cmd,1)[-1].strip().strip('"\'')
+        if re.sub(r'\b(?:daemon|master_process)\s+(?:on|off)\s*;','',extra).strip(): fail('Custom nginx global directives; manual review required')
+    return pid
 
 def nginx_dump():
     required(['nginx','-t']); return required(['nginx','-T'])
@@ -680,6 +716,37 @@ def nginx_server_blocks(body):
         else: words.append(t)
     if stack or words: fail('Unrecognized nginx configuration nesting')
     return blocks,includes
+
+def global_http_slot(dump,domain):
+    docs=sections(dump)
+    if not docs: fail('Cannot identify nginx main config')
+    body=docs[0][1]
+    token=re.compile(r'''#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[{};]|[^\s{};#]+''')
+    stack=[]; words=[]; http=[]
+    for match in token.finditer(body):
+        v=match.group(0)
+        if v.startswith('#'): continue
+        if v=='{':
+            if not words: fail('Unknown nginx main configuration')
+            stack.append(words[0]); words=[]
+        elif v=='}':
+            if not stack or words: fail('Invalid nginx main nesting')
+            stack.pop()
+        elif v==';':
+            if stack==['http'] and len(words)==2 and words[0]=='include': http.append(words[1].strip('"\''))
+            words=[]
+        else: words.append(v)
+    if stack or words: fail('Invalid nginx main configuration')
+    all_patterns=[]
+    for _,section in docs: all_patterns.extend(nginx_server_blocks(section)[1])
+    for root in GLOBAL_ROOTS:
+        pattern=root+'/*.conf'
+        if http.count(pattern)!=1: continue
+        names=[os.path.join(root,'server-guard-'+hashlib.sha256(domain.encode('ascii')).hexdigest()[:16]+'.conf'),
+               os.path.join(root,'server-guard-http-settings.conf')]
+        if all([x for x in all_patterns if fnmatch.fnmatchcase(name,x)]==[pattern] for name in names):
+            trusted_dir(root); return root
+    fail('No unique root-owned HTTP include for Server Guard; no files written')
 
 def parse_listener(words):
     if len(words)<2 or 'default_server' in words[2:] or 'default' in words[2:]: fail('Default or invalid vhost listener')
@@ -731,6 +798,9 @@ def panel_scope_path(domain,path):
     name=re.escape(domain)
     if re.match(r'^/etc/nginx/fastpanel2-sites/[A-Za-z0-9_-]+/'+name+r'[.]conf$',path): return 'FastPanel'
     if re.match(r'^/etc/nginx/vhosts/[A-Za-z0-9_-]+/'+name+r'[.]conf$',path): return 'ISPmanager'
+    if re.match(r'^/www/server/panel/vhost/nginx/'+name+r'[.]conf$',path): return 'aaPanel'
+    if re.match(r'^/home/[A-Za-z0-9_-]+/conf/web/'+name+r'/nginx(?:[.]ssl)?[.]conf$',path): return 'Hestia'
+    if re.match(r'^/home/[A-Za-z0-9_-]+/conf/web/(?:s?nginx[.]'+name+'|'+name+r'[.]nginx)[.]conf$',path): return 'Vesta/Hestia'
     return None
 
 def fastpanel_targets(dump,domain):
@@ -751,6 +821,8 @@ def fastpanel_targets(dump,domain):
                 if panel=='FastPanel' and [x for x in direct if x==['include',file[:-5]+'.includes']]!=[['include',file[:-5]+'.includes']]:
                     fail('Expected dedicated FastPanel include missing: '+file)
                 if panel=='ISPmanager' and not any(x[0]=='root' or x[:2]==['set','$root_path'] or (x[0]=='include' and len(x)==2 and '/vhosts-resources/'+domain+'/' in x[1]) for x in direct): fail('Unrecognized ISPmanager application layout')
+                if panel=='aaPanel' and not any(x[0]=='root' for x in direct): fail('Unrecognized aaPanel application layout')
+                if panel in ('Hestia','Vesta/Hestia') and not any(x[0]=='root' or (x[0]=='include' and len(x)==2 and domain in x[1] and x[1].startswith('/home/')) for x in direct): fail('Unrecognized Hestia/Vesta layout')
                 have_application=True
             listeners=[parse_listener(x) for x in direct if x[0]=='listen']
             if not listeners: fail('No supported panel listener: '+file)
@@ -814,16 +886,19 @@ def is_fastpanel_plan(domain,targets):
     pattern=re.compile(r'^/etc/nginx/fastpanel2-sites/[A-Za-z0-9_-]+/'+re.escape(domain)+r'[.]conf$')
     return bool(targets) and all(panel_scope_path(domain,p) for p,_ in targets)
 
-def shared_settings(mode):
+def shared_settings(mode,root=None):
+    root=root or GLOBAL
+    if root not in GLOBAL_ROOTS and root!=GLOBAL: fail('Unknown managed HTTP include root')
     # Stable format for co-owned settings, independent of script version.
     if mode not in ('observe','rate'): fail('Invalid shared HTTP mode')
     rows=['# Managed by Server Guard shared HTTP settings v1','limit_req_status 429;']
     if mode=='observe': rows.append('limit_req_dry_run on;')
-    return (os.path.join(GLOBAL,'server-guard-http-settings.conf'),('\n'.join(rows)+'\n').encode('ascii'))
+    return (os.path.join(root,'server-guard-http-settings.conf'),('\n'.join(rows)+'\n').encode('ascii'))
 
 def validate_shared(entry,mode):
-    path,body=shared_settings(mode)
-    if not isinstance(entry,(tuple,list)) or len(entry)!=2 or entry[0]!=path or entry[1]!=decode(body):
+    if not isinstance(entry,(tuple,list)) or len(entry)!=2: fail('Invalid shared settings entry')
+    path,body=shared_settings(mode,os.path.dirname(entry[0]))
+    if entry[0]!=path or entry[1]!=decode(body):
         fail('Invalid shared HTTP settings in manifest')
     return path,body
 
@@ -855,6 +930,7 @@ def shared_rate_plan(dump,domain):
     if len(inventory)>=MAX_SHARED_PROFILES: fail('Shared profile limit reached; remove unused policies first')
     owned={}
     for name,data in inventory:
+        if data['shared'][0]!=path or data.get('phase')=='pending': fail('Existing policy uses another root or is incomplete; rollback first')
         if name==domain: fail('Existing HTTP policy for this domain; rollback first')
         if data.get('mode')!=mode: fail('Existing FastPanel HTTP policies use another mode; observe and enforce cannot be mixed')
         entries=data['files']
@@ -881,14 +957,23 @@ def behavior_config_files(domain,profiles,targets,crawlers):
     if (len(profiles)!=1 or profiles[0].get('kind')!='route' or POLICY!='rate'
             or BACKEND!='nginx' or crawlers or PROXY_IP or ALLOW or not valid_domain(domain)):
         fail('Route-wide candidate requires one exact route, Nginx rate, no mixed profiles or allowlist')
-    route=profiles[0]['route']
+    route=profiles[0]['route']; peer=profiles[0].get('peer')
     if not ROUTE.match(route) or protected_path(route): fail('Unsafe route')
+    if peer:
+        parsed=ip_bytes(peer)
+        if not parsed or socket.inet_ntop(parsed[0],parsed[1])!=peer: fail('Invalid logged source selector')
     tag='sg_'+hashlib.sha256(domain.encode('ascii')).hexdigest()[:16]
     host=domain.replace('.','[.]')
     rows=['# Managed by Server Guard '+VERSION,
-          'map "$server_name:$host:$request_method:$request_uri" $'+tag+'_key {',
+          'map $request_uri $'+tag+'_query_safe {','    default 1;',
+          '    "~*'+BEHAVIOR_QUERY_PATTERN+'" 0;','    "~[?].*%" 0;','}']
+    if peer:
+        rows+=['geo $remote_addr $'+tag+'_peer {','    default 0;','    '+peer+' 1;','}']
+    else:
+        rows+=['map $host $'+tag+'_peer {','    default 1;','}']
+    rows+=['map "$server_name:$host:$'+tag+'_peer:$'+tag+'_query_safe:$request_method:$request_uri" $'+tag+'_key {',
           '    default "";',
-          '    "~^(?:www[.])?'+host+':(?:www[.])?'+host+':(?:GET|HEAD):'+route.replace('.','[.]')+'(?:[?].*)?$" flood;',
+          '    "~^(?:www[.])?'+host+':(?:www[.])?'+host+':1:1:(?:GET|HEAD):'+route.replace('.','[.]')+'(?:[?].*)?$" flood;',
           '}','limit_req_zone $'+tag+'_key zone='+tag+'_zone:1m rate='+str(RATE)+'r/s;']
     files=[(os.path.join(GLOBAL,'server-guard-'+tag[3:]+'.conf'),('\n'.join(rows)+'\n').encode('ascii'))]
     files.extend((p,('\n'.join(rate_snippet(tag))+'\n').encode('ascii')) for p in sorted(set(x[0] for x in targets)))
@@ -1075,6 +1160,7 @@ def backend_test(backend):
 
 def backend_reload(backend):
     svc=backend_test(backend)
+    if backend=='nginx': validate_nginx_runtime()
     required(['systemctl','reload',svc])
 
 def rollback(domain):
@@ -1092,7 +1178,7 @@ def rollback(domain):
         shared=validate_shared(data['shared'],data.get('mode'))
         others=[item for item in shared_inventory() if item[0]!=domain]
         if others:
-            if any(item[1].get('mode')!=data.get('mode') for item in others): fail('Inconsistent shared HTTP mode; manual review required')
+            if any(item[1].get('mode')!=data.get('mode') or item[1]['shared'][0]!=shared[0] for item in others): fail('Inconsistent shared HTTP mode; manual review required')
             verified_managed_file(*shared)
         else:
             files.append(shared)
@@ -1317,7 +1403,7 @@ def measurement_report(domain=''):
     if not valid_domain(name) or not ROUTE.match(route) or protected_path(route): fail('Invalid measurement manifest')
     if now//60*60-300<meta['recorded_at']+60:
         print('Недостаточно времени для отдельного пятиминутного окна после применения. Повторите вручную позднее.'); return
-    fresh=route_sample(sample_file(meta['log']),now,route)
+    fresh=route_sample(sample_file(meta['log']),now,route,meta.get('peer'))
     prior=meta['before']
     print('=== СРАВНЕНИЕ HTTP '+name+' '+route+' ===')
     for label,window in (('BEFORE',prior),('AFTER',fresh)):
@@ -1428,7 +1514,7 @@ def interactive_menu(domain,candidates,proxy_allowed,action=None):
     if index is None: return None
     selected=available[index][1]
     if is_behavior(selected['selected']) and not OBSERVE:
-        print('Новый профиль: общий лимит на конкретный PHP-маршрут, включая обычных посетителей.')
+        print('Новый профиль: точный PHP-маршрут; обычные совпавшие посетители тоже могут быть ограничены.')
         print('1) Наблюдение (рекомендуется), 2) Активное ограничение, 0) Отмена')
         choice=tty_choice('Режим [0/1/2]: ')
         if choice not in ('1','2'): return None
@@ -1436,6 +1522,7 @@ def interactive_menu(domain,candidates,proxy_allowed,action=None):
     return selected
 
 def preflight(domain,profiles,crawlers):
+    global GLOBAL
     protect_target(domain,'')
     if PROXY_IP and BACKEND!='nginx': fail('Proxy profile requires Nginx')
     if WORDPRESS and (BACKEND!='nginx' or POLICY!='rate'): fail('Public route automatic protection requires Nginx rate policy; use --php-only for legacy Apache support')
@@ -1452,7 +1539,9 @@ def preflight(domain,profiles,crawlers):
         if os.path.lexists(manifest(domain)): fail('Existing transaction; rollback first')
         return plan
     required(['systemctl','is-active','nginx'])
+    master=validate_nginx_runtime()
     dump=nginx_dump()
+    GLOBAL=global_http_slot(dump,domain)
     fastpanel=any(panel_scope_path(domain,p) for p,_ in sections(dump))
     if POLICY=='rate' and not fastpanel and RATE_DIRECTIVE.search(dump):
         fail('Existing limit_req policy detected; refusing to override inheritance. Use explicit --policy block or integrate manually.')
@@ -1470,7 +1559,7 @@ def preflight(domain,profiles,crawlers):
         if os.path.lexists(p): fail('Already exists: '+p+'; use --rollback first if managed')
     path=manifest(domain)
     if os.path.lexists(path): fail('Existing transaction: '+path+'; use --rollback first')
-    return (digest(dump.encode('utf-8')),targets,files)
+    return (digest((master+'\n'+dump).encode('utf-8')),targets,files)
 
 def estimate(result,crawlers):
     total=result.get('total',0); dynamic=result.get('dynamic',0)
@@ -1508,17 +1597,18 @@ def show_plan(result,crawlers,plan):
         for g in result['selected']: print('  MATCH',g.get('route','/'),'requests='+str(g.get('requests',0)),'UA='+g['ua'])
     if is_behavior(result['selected']):
         g=result['selected'][0]
-        print('ROUTE-WIDE: exact PHP route, GET/HEAD, all visitors regardless of IP/UA. No IP ban.')
+        print('EXACT ROUTE: GET/HEAD; '+('logged address '+g['peer']+' only (may be proxy or NAT)' if g.get('peer') else 'all visitors regardless of IP/UA')+'. No firewall or IP ban.')
         print('Evidence:',', '.join(g['reasons']),'score='+str(g['score']))
         print('Earlier sampled p90 requests/min:',g['baseline_rpm'],'sampled minutes:',g['baseline_minutes'])
         print('Earlier traffic is not a trusted normal baseline. Suggested rate is not verified capacity.')
-        print('Risk: legitimate traffic on this route shares the same bucket; observe first when possible.')
+        print('Risk: legitimate matching traffic shares the same bucket. A logged address may not equal nginx remote_addr; observe first.')
+        print('Known sensitive query parameters are excluded.')
     if PROXY_IP:
         print('PROXY SCOPE: exact effective server/host, logged address, UA and GET/HEAD PHP endpoint; one shared bucket. No proxy IP block or real-IP trust changes.')
         print('Ordinary users with matching signatures can be rate limited. Origin probe does not validate traffic through the proxy.')
         for g in result['selected']: print('  MATCH',g['route'],'requests='+str(g['requests']),'UA='+g['ua'])
     if plan is not None and is_fastpanel_plan(result['domain'],plan[1]):
-        print('FASTPANEL: host-scoped HTTP include only; existing panel files untouched. Multiple managed domains may share one mode; unmanaged rate policies or mixed observe/enforce are refused.')
+        print('PANEL ADAPTER: host-scoped HTTP include only; existing panel files untouched. Multiple managed domains may share one mode; unmanaged rate policies or mixed observe/enforce are refused.')
     if OBSERVE: print('OBSERVE: Nginx records excess matches but does not reject them. This is a real configuration change.')
     if POLICY=='rate': print('Coverage estimates matched traffic, not rejected traffic; burst allowance and timing affect the result.')
     if ALLOW: print('Allowlist exclusions are not subtracted from sample coverage.')
@@ -1555,7 +1645,7 @@ def apply(domain,profiles,crawlers,expected=None,evidence=None):
     RUN_RESULT='Применение начато; при ошибке проверьте журнал и конфигурацию.'
     record={'domain':domain,'phase':'pending','expires_at':int(time.time())+TTL if TTL else 0,'backend':BACKEND,'mode':'observe' if OBSERVE else POLICY,'files':[(p,decode(body)) for p,body in files]}
     if evidence and is_behavior(profiles) and evidence.get('measurement') and evidence.get('log'):
-        record['measurement']={'route':profiles[0]['route'],'log':evidence['log'],
+        record['measurement']={'route':profiles[0]['route'],'peer':profiles[0].get('peer'),'log':evidence['log'],
                                'before':evidence['measurement'],'recorded_at':int(time.time())}
     if fastpanel:
         shared_path,shared_body=shared_settings(record['mode'])
@@ -1573,8 +1663,7 @@ def apply(domain,profiles,crawlers,expected=None,evidence=None):
             dump=nginx_dump(); loaded=set(p for p,_ in sections(dump))
         if not all(p in loaded for p,_ in files): fail('Generated include not loaded by selected web server')
         reload_attempted=True
-        if BACKEND=='apache': backend_reload(BACKEND)
-        else: required(['systemctl','reload','nginx'])
+        backend_reload(BACKEND)
         time.sleep(1)
         for _,listener in targets:
             if profiles and POLICY=='block' and not ALLOW:

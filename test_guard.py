@@ -13,10 +13,36 @@ def line(ip, ua=UA,path='/viewforum.php?token=hidden',status='200',stamp=STAMP):
 class Tests(unittest.TestCase):
     def setUp(self):
         scope.update(BACKEND='nginx',POLICY='block',RATE=5,ALLOW=[],TTL=0,EXTRA_INCLUDE=None,EXTRA_LOG=None,VERIFY_DNS=False,CF_CHECK=False,EXTERNAL_EXPIRY=False,WORDPRESS=False,OBSERVE=False,HISTORY=None,AUTO_SCAN=False,VERBOSE=True,PROXY_IP=None,QUICK=False,SCAN_SECONDS=20,SCAN_PARTIAL=False,MENU_HINTS=[])
+    def test_behavior_high_volume_single_source_without_5xx(self):
+        rows=[]
+        for m in range(-5,0):
+            stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime((NOW//60+m)*60+10))
+            rows.extend(line('192.0.2.10','agent/%d'%i,path='/index.php?i=1',stamp=stamp) for i in range(250))
+            rows.extend(line('192.0.2.11',path='/index.php?rest_route=/api',stamp=stamp) for _ in range(20))
+        got=scope['behavioral_candidates'](rows,NOW)
+        self.assertEqual(len(got),1); self.assertEqual(got[0]['peer'],'192.0.2.10')
+        self.assertEqual(got[0]['requests'],1250)
+        self.assertFalse(scope['behavior_query_safe']('/index.php?rest_route=/api'))
+        self.assertFalse(scope['behavior_query_safe']('/index.php?%72est_route=/api'))
+    def test_global_http_slot_isolation(self):
+        root='# configuration file /etc/nginx/nginx.conf:\nevents {} http { include /etc/nginx/conf.d/*.conf; }\n'
+        with patch.dict(scope,{'trusted_dir':lambda p:None}):
+            self.assertEqual(scope['global_http_slot'](root,'example.test'),'/etc/nginx/conf.d')
+            self.assertEqual(scope['global_http_slot'](root.replace('/etc/nginx/conf.d','/www/server/panel/vhost/nginx'),'example.test'),'/www/server/panel/vhost/nginx')
+            with self.assertRaises(scope['GuardError']): scope['global_http_slot'](root.replace('http {','stream {'),'example.test')
+            with self.assertRaises(scope['GuardError']): scope['global_http_slot'](root.replace('events {}','stream { include /etc/nginx/conf.d/*.conf; } events {}'),'example.test')
+    def test_panel_adapter_known_layout_fixtures(self):
+        for p in ('/www/server/panel/vhost/nginx/example.test.conf','/home/user/conf/web/example.test/nginx.conf','/home/user/conf/web/nginx.example.test.conf'):
+            dump='# configuration file '+p+':\nserver { listen 80; server_name example.test; root /var/www/example.test; }\n'
+            self.assertEqual(scope['fastpanel_targets'](dump,'example.test'),[(p,('127.0.0.1',80))])
+            with self.assertRaises(scope['GuardError']): scope['fastpanel_targets'](dump.replace('server_name example.test','server_name example.test other.test'),'example.test')
+    def test_runtime_refuses_different_master(self):
+        with patch.dict(scope,{'required':lambda *a:'MainPID=123','read_bytes':lambda *a:b'nginx: master process /usr/sbin/nginx -c /tmp/custom.conf'}), patch.object(os,'readlink',return_value='/tmp/other/nginx'):
+            with self.assertRaises(scope['GuardError']): scope['validate_nginx_runtime']()
     def test_route_sample_status_and_window(self):
         def stamp(minute): return time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime((NOW//60+minute)*60))
         rows=[line('192.0.2.1',path='/index.php',stamp=stamp(-6))]
-        rows += [line('192.0.2.1',path='/index.php?token=hidden',stamp=stamp(-5),status='429')]
+        rows += [line('192.0.2.1',path='/index.php?i=hidden',stamp=stamp(-5),status='429')]
         rows += [line('192.0.2.1',path='/index.php',stamp=stamp(-1),status='200')]
         rows += [line('192.0.2.1',path='/index.php',stamp=stamp(-1),status='503')]
         rows += [line('192.0.2.1',path='/login.php',stamp=stamp(-1))]
@@ -78,6 +104,7 @@ class Tests(unittest.TestCase):
                     self.assertIn('200',codes)
                     self.assertEqual(req('example.test','/other.php','agent/1'),'200')
                     self.assertEqual(req('example.test','/login.php','agent/1'),'200')
+                    self.assertEqual(req('example.test','/index.php?rest_route=/api','agent/1'),'200')
                     self.assertEqual(req('other.test','/index.php','agent/1'),'200')
                 finally: proc.terminate(); proc.wait(timeout=5)
     def test_startup_exit_does_not_scan_or_write(self):
@@ -452,11 +479,11 @@ class Tests(unittest.TestCase):
             files=[(global_path,b'global'),(target,b'vhost')]
             def fake_dump():
                 return ''.join('# configuration file '+f+':\nbody\n' for f,_ in files if os.path.exists(f))
-            with patch.dict(scope,{'STATE':td,'trusted_dir':lambda p:None,'nginx_dump':fake_dump,'target_includes':lambda d,n:[(target,('127.0.0.1',80))],'config_files':lambda *a:files,'required':lambda *a:'','cpu':lambda:None,'http_probe':lambda *a:'200 0.1','time':type('T',(),{'sleep':staticmethod(lambda s:None)})}):
+            with patch.dict(scope,{'STATE':td,'trusted_dir':lambda p:None,'nginx_dump':fake_dump,'validate_nginx_runtime':lambda:'123','global_http_slot':lambda d,n:scope['GLOBAL'],'target_includes':lambda d,n:[(target,('127.0.0.1',80))],'config_files':lambda *a:files,'required':lambda *a:'','cpu':lambda:None,'http_probe':lambda *a:'200 0.1','time':type('T',(),{'sleep':staticmethod(lambda s:None)})}):
                 with self.assertRaises(scope['GuardError']): scope['apply']('example.test',[{'ua':UA,'route':'/viewforum.php'}],[])
                 self.assertFalse(any(os.path.exists(f) for f,_ in files)); self.assertFalse(os.path.exists(manifest))
             def probe(d,l,ua,r): return '403 0.01' if ua==UA else '200 0.1'
-            with patch.dict(scope,{'STATE':td,'trusted_dir':lambda p:None,'nginx_dump':fake_dump,'target_includes':lambda d,n:[(target,('127.0.0.1',80))],'config_files':lambda *a:files,'required':lambda *a:'','cpu':lambda:None,'http_probe':probe,'time':type('T',(),{'sleep':staticmethod(lambda s:None)})}):
+            with patch.dict(scope,{'STATE':td,'trusted_dir':lambda p:None,'nginx_dump':fake_dump,'validate_nginx_runtime':lambda:'123','global_http_slot':lambda d,n:scope['GLOBAL'],'target_includes':lambda d,n:[(target,('127.0.0.1',80))],'config_files':lambda *a:files,'required':lambda *a:'','cpu':lambda:None,'http_probe':probe,'time':type('T',(),{'sleep':staticmethod(lambda s:None)})}):
                 scope['apply']('example.test',[{'ua':UA,'route':'/viewforum.php'}],[])
                 self.assertTrue(all(os.path.exists(f) for f,_ in files)); self.assertTrue(os.path.exists(manifest))
                 self.assertEqual(__import__('json').loads(pathlib.Path(manifest).read_text())['phase'],'active')

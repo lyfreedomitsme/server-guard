@@ -1,3 +1,6 @@
+0.14.0: conditional panel/runtime adapters and narrow source-route policies, verify exact revision CI.
+0.13.0: six CI jobs passed; AlmaLinux 8 57 tests; isolated benchmark 120 -> 5 flood backend hits, normal 30/30 and login 10/10; https://github.com/lyfreedomitsme/server-guard/actions/runs/50490997399
+
 0.13.0: added before/after route measurement and isolated Nginx benchmark. Verify final CI.
 0.12.0: all six jobs passed: https://github.com/lyfreedomitsme/server-guard/actions/runs/50490689153
 
