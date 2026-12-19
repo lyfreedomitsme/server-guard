@@ -40,3 +40,15 @@ jobs:
       - run: bash server_guard.sh --version
       - run: python3 test_guard.py
       - run: python3 test_guard_legacy.py
+
+  almalinux8:
+    runs-on: ubuntu-24.04
+    container: almalinux:8
+    steps:
+      - uses: actions/checkout@v4
+      - run: dnf -y module enable nginx:1.24 && dnf -y install python3 nginx httpd && (command -v curl || dnf -y install curl)
+      - run: bash -n server_guard.sh
+      - run: bash server_guard.sh --version
+      - run: sha256sum -c SHA256SUMS
+      - run: python3 test_guard.py
+      - run: python3 test_guard_legacy.py

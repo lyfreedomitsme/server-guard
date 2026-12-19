@@ -12,7 +12,153 @@ def line(ip, ua=UA,path='/viewforum.php?token=hidden',status='200',stamp=STAMP):
     return '%s - - [%s] "GET %s HTTP/1.1" %s 100 "-" "%s"'%(ip,stamp,path,status,ua)
 class Tests(unittest.TestCase):
     def setUp(self):
-        scope.update(BACKEND='nginx',POLICY='block',RATE=5,ALLOW=[],TTL=0,EXTRA_INCLUDE=None,EXTRA_LOG=None,VERIFY_DNS=False,CF_CHECK=False,EXTERNAL_EXPIRY=False,WORDPRESS=False,OBSERVE=False,HISTORY=None,AUTO_SCAN=False,VERBOSE=True)
+        scope.update(BACKEND='nginx',POLICY='block',RATE=5,ALLOW=[],TTL=0,EXTRA_INCLUDE=None,EXTRA_LOG=None,VERIFY_DNS=False,CF_CHECK=False,EXTERNAL_EXPIRY=False,WORDPRESS=False,OBSERVE=False,HISTORY=None,AUTO_SCAN=False,VERBOSE=True,PROXY_IP=None,QUICK=False,SCAN_SECONDS=20,SCAN_PARTIAL=False,MENU_HINTS=[])
+    def test_menu_default_exit_and_no_candidate(self):
+        for choice in ('','0','1','3','nonsense'):
+            with patch.dict(scope,{'tty_choice':lambda p:choice,'managed_profiles':lambda d:[],'state_setup':lambda:self.fail('unexpected write')}):
+                self.assertIsNone(scope['interactive_menu']('',[],True))
+    def test_menu_select_install_observe_and_partial_scan(self):
+        data={'domain':'example.test','selected':[],'crawlers':[]}
+        for action,want in [('1',False),('3',True)]:
+            with patch.dict(scope,{'tty_choice':lambda p:action,'managed_profiles':lambda d:[],'POLICY':'rate','BACKEND':'nginx','state_setup':lambda:self.fail('menu must not write')}):
+                self.assertEqual(scope['interactive_menu']('',[(100,data)],True),data)
+                self.assertEqual(scope['OBSERVE'],want)
+        with patch.dict(scope,{'SCAN_PARTIAL':True,'tty_choice':lambda p:'1','managed_profiles':lambda d:[]}):
+            self.assertIsNone(scope['interactive_menu']('',[(100,data)],True))
+    def test_menu_remove_only_owned_and_confirmed(self):
+        profile=('example.test',{'domain':'example.test','files':[['/tmp/owned','text']]},'snapshot')
+        for confirm,expected in [('n',[]),('y',['example.test'])]:
+            choices=['2',confirm]; removed=[]
+            with patch.dict(scope,{'tty_choice':lambda p:choices.pop(0),'managed_profiles':lambda d:[profile],'state_setup':lambda:os.open('/dev/null',os.O_RDONLY),'rollback':removed.append}):
+                self.assertIsNone(scope['interactive_menu']('',[],True))
+            self.assertEqual(removed,expected)
+    def test_menu_proxy_explicit_confirmation(self):
+        candidate={'domain':'example.test','selected':[],'crawlers':[]}
+        for confirm in ('n','y'):
+            choices=['4','1',confirm]+(['3'] if confirm=='y' else [])
+            with patch.dict(scope,{'MENU_HINTS':[(500,'example.test','192.0.2.10')],'tty_choice':lambda p:choices.pop(0),'managed_profiles':lambda d:[],'inspect':lambda d:[(100,candidate)],'BACKEND':'nginx','POLICY':'rate','state_setup':lambda:self.fail('menu must not write')}):
+                got=scope['interactive_menu']('',[],True)
+                self.assertEqual(got,candidate if confirm=='y' else None)
+                self.assertEqual(scope['PROXY_IP'],'192.0.2.10' if confirm=='y' else None)
+    def test_proxy_exact_endpoint_candidates(self):
+        peer='192.0.2.10'
+        rows=[line(peer,path='/index.php?secret=hidden') for _ in range(160)]
+        rows += [line(peer,path='/help.php') for _ in range(140)]
+        rows += [line(peer,path='/reg.php') for _ in range(350)]
+        rows += [line(peer,path='/image.jpg') for _ in range(300)]
+        rows += [line(peer,path='/index.php',status='429') for _ in range(300)]
+        rows += [line(peer,path='/index.php').replace('"GET ','"POST ') for _ in range(300)]
+        rows += [line('192.0.2.11',path='/other.php') for _ in range(400)]
+        with patch.dict(scope,{'PROXY_IP':peer,'AUTO_SCAN':True,'WORDPRESS':True,'POLICY':'rate'}):
+            selected=scope['proxy_candidates'](rows,NOW)
+            self.assertEqual([(g['route'],g['requests']) for g in selected],[('/index.php',160),('/help.php',140)])
+            self.assertNotIn('secret',str(selected))
+            self.assertFalse(scope['proxy_candidates']([line(peer,path='/index.php')]*150,NOW))
+            mixed=rows+[line(peer,ua='Mozilla/5.0',path='/index.php') for _ in range(80)]
+            self.assertNotIn('/index.php',[g['route'] for g in scope['proxy_candidates'](mixed,NOW)])
+            self.assertFalse(scope['analyze']([line(peer)]*300,NOW)['selected'])
+    def test_proxy_cli_refuses_unsafe_combinations(self):
+        for args in (['--dry-run','--proxy-ip','192.0.2.1'],
+                     ['--apply','--domain','example.test','--proxy-ip','192.0.2.1'],
+                     ['--apply','--yes','--rate','2','--domain','example.test','--proxy-ip','192.0.2.1'],
+                     ['--dry-run','--domain','example.test','--proxy-ip','192.0.2.1/24'],
+                     ['--dry-run','--domain','example.test','--proxy-ip','192.0.2.1','--policy','block']):
+            with patch.object(scope['sys'],'argv',['guard']+args):
+                with self.assertRaises(SystemExit) as exc: scope['main']()
+                self.assertEqual(exc.exception.code,2)
+    def test_scan_budget_prevents_apply(self):
+        def incomplete(domain):
+            scope['SCAN_PARTIAL']=True
+            return [(100,{'domain':'example.test','selected':[],'crawlers':[]})]
+        with patch.object(scope['sys'],'argv',['guard','--apply']), patch.object(os,'geteuid',return_value=0), patch.dict(scope,{'inspect':incomplete,'print_platform':lambda:None,'detect_backend':lambda:'nginx','preflight':lambda *a:self.fail('incomplete scan must not plan'),'state_setup':lambda:self.fail('incomplete scan must not write')}):
+            scope['main']()
+    def test_fastpanel_log_discovery(self):
+        from types import SimpleNamespace
+        a='/var/www/u/data/logs/example.test-frontend.access.log'
+        b='/var/www/u/data/logs/example.test-backend.access.log'
+        c='/var/log/fastpanel2-sites/u/example.test-frontend.access.log'
+        def st(p): return SimpleNamespace(st_mode=0o100644,st_mtime=NOW+(10 if p==b else 0),st_dev=1,st_ino=2 if p==b else 1)
+        with patch.object(scope['glob'],'glob',return_value=[b,a,c]), patch.object(scope['os'],'stat',side_effect=st):
+            found=scope['discover_logs']('example.test',NOW)
+            self.assertEqual(len(found),1)
+            self.assertEqual(found[0][1],'example.test')
+            self.assertTrue(found[0][2].endswith('-frontend.access.log'))
+    def test_fastpanel_no_overwrite_plan(self):
+        p='/etc/nginx/fastpanel2-sites/u/example.test.conf'
+        dump='# configuration file '+p+':\nserver { listen 192.0.2.1:443 ssl; server_name example.test www.example.test; include '+p[:-5]+'.includes; location / { proxy_pass http://127.0.0.1:81; } }\nserver { listen 192.0.2.1:80; server_name example.test www.example.test; return 301 https://$host$request_uri; }\n'
+        targets=scope['fastpanel_targets'](dump,'example.test')
+        self.assertEqual(len(targets),2)
+        with patch.dict(scope,{'POLICY':'rate','PROXY_IP':'192.0.2.10','AUTO_SCAN':True}):
+            files=scope['fastpanel_config_files']('example.test',[{'ua':UA,'route':'/index.php','proxy':'192.0.2.10'}],targets,[])
+            self.assertEqual(len(files),1)
+            self.assertTrue(files[0][0].startswith('/etc/nginx/conf.d/server-guard-'))
+            self.assertIn(b'$server_name:$host:$remote_addr:$request_method:$uri:$http_user_agent',files[0][1])
+            self.assertNotIn(b'limit_req_zone $binary_remote_addr',files[0][1])
+            self.assertNotIn(b'limit_req_status 429;',files[0][1])
+            self.assertIn(b'limit_req_status 429;',scope['shared_settings']('rate')[1])
+        with self.assertRaises(scope['GuardError']): scope['fastpanel_targets'](dump.replace('www.example.test','other.test'),'example.test')
+    def test_shared_rate_ownership_mode_and_rollback(self):
+        if os.geteuid()!=0: self.skipTest('root-owned manifest test')
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            state=pathlib.Path(td)/'state'; state.mkdir()
+            globaldir=pathlib.Path(td)/'conf.d'; globaldir.mkdir()
+            with patch.dict(scope,{'STATE':str(state),'GLOBAL':str(globaldir),'trusted_dir':lambda p:None,'backend_reload':lambda backend:None,'POLICY':'rate','OBSERVE':False,'PROXY_IP':'192.0.2.10','AUTO_SCAN':True}):
+                settings=scope['shared_settings']('rate')
+                self.assertEqual(scope['shared_rate_plan']('','example.test'),[settings])
+                pathlib.Path(settings[0]).write_bytes(settings[1])
+                def install(domain):
+                    targets=[('/etc/nginx/fastpanel2-sites/u/'+domain+'.conf',('127.0.0.1',80))]
+                    entries=scope['fastpanel_config_files'](domain,[{'ua':UA,'route':'/index.php','proxy':'192.0.2.10'}],targets,[])
+                    for p,b in entries: pathlib.Path(p).write_bytes(b)
+                    record={'domain':domain,'backend':'nginx','mode':'rate','files':[(p,b.decode()) for p,b in entries],'shared':[settings[0],settings[1].decode()]}
+                    manifest=state/(domain+'.json'); manifest.write_text(json.dumps(record)); manifest.chmod(0o600)
+                    return entries[0][0]
+                first=install('example.test')
+                dump=''.join('# configuration file '+str(p)+':\n'+p.read_text()+'\n' for p in sorted(globaldir.glob('*.conf')))
+                self.assertEqual(scope['shared_rate_plan'](dump,'second.test'),[])
+                with patch.dict(scope,{'OBSERVE':True}):
+                    with self.assertRaisesRegex(scope['GuardError'],'another mode'): scope['shared_rate_plan'](dump,'second.test')
+                with self.assertRaisesRegex(scope['GuardError'],'unmanaged'): scope['shared_rate_plan'](dump+'# configuration file /etc/nginx/foreign.conf:\nlimit_req zone=other;\n','second.test')
+                second=install('second.test')
+                scope['rollback']('example.test')
+                self.assertFalse(os.path.exists(first)); self.assertTrue(os.path.exists(second)); self.assertTrue(os.path.exists(settings[0]))
+                scope['rollback']('second.test')
+                self.assertFalse(os.path.exists(second)); self.assertFalse(os.path.exists(settings[0]))
+    def test_proxy_rate_nginx_isolation_and_observe(self):
+        if not pathlib.Path('/usr/sbin/nginx').exists(): self.skipTest('nginx missing')
+        for observe in (False,True):
+            with tempfile.TemporaryDirectory() as td:
+                p=pathlib.Path(td); (p/'www').mkdir()
+                for name in ('index.php','help.php','other.php','image.jpg'): (p/'www'/name).write_text('ok')
+                sock=socket.socket(); sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]; sock.close()
+                with patch.dict(scope,{'PROXY_IP':'127.0.0.1','AUTO_SCAN':True,'POLICY':'rate','RATE':1,'OBSERVE':observe}):
+                    files=scope['proxy_config_files']('example.test',[{'ua':UA,'route':'/index.php','proxy':'127.0.0.1'}],[],True,True)
+                    second=scope['proxy_config_files']('second.test',[{'ua':UA,'route':'/index.php','proxy':'127.0.0.1'}],[],True,True)
+                    settings=scope['shared_settings']('observe' if observe else 'rate')
+                (p/'map.conf').write_bytes(files[0][1]+second[0][1]+settings[1])
+                loc=' location / { root '+td+'/www; } '
+                (p/'nginx.conf').write_text('pid '+td+'/nginx.pid; error_log '+td+'/error.log; events {} http { access_log off; include '+td+'/map.conf; server { listen 127.0.0.1:'+str(port)+'; server_name example.test; '+loc+' } server { listen 127.0.0.1:'+str(port)+'; server_name second.test; '+loc+' } server { listen 127.0.0.1:'+str(port)+'; server_name other.test; '+loc+' } }')
+                args=['/usr/sbin/nginx','-p',td+'/', '-c',str(p/'nginx.conf')]
+                subprocess.check_call(args+['-t']); proc=subprocess.Popen(args+['-g','daemon off; master_process off;'])
+                try:
+                    time.sleep(.2)
+                    def req(host,ua,path):
+                        return subprocess.check_output(['curl','-q','--noproxy','*','-s','-o','/dev/null','-w','%{http_code}','-H','Host: '+host,'-A',ua,'http://127.0.0.1:%d%s'%(port,path)]).decode()
+                    codes=[req('example.test',UA,'/index.php') for _ in range(12)]
+                    self.assertIn('200',codes)
+                    if observe: self.assertEqual(set(codes),{'200'})
+                    else: self.assertIn('429',codes)
+                    self.assertEqual(req('second.test',UA,'/index.php'),'200')
+                    second_codes=[req('second.test',UA,'/index.php') for _ in range(10)]
+                    if observe: self.assertEqual(set(second_codes),{'200'})
+                    else: self.assertIn('429',second_codes)
+                    self.assertEqual(req('other.test',UA,'/index.php'),'200')
+                    self.assertEqual(req('example.test',UA,'/other.php'),'200')
+                    self.assertEqual(req('example.test',UA,'/image.jpg'),'200')
+                    self.assertEqual(req('example.test','Mozilla/5.0','/index.php'),'200')
+                finally: proc.terminate(); proc.wait(timeout=5)
+                if observe: self.assertIn('dry run',(p/'error.log').read_text())
     def test_auto_scan_generic_firefox_and_wordpress(self):
         firefox='Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0'
         with patch.dict(scope,{'AUTO_SCAN':True,'WORDPRESS':True}):
@@ -92,7 +238,7 @@ class Tests(unittest.TestCase):
             seen.append((domain,scope['AUTO_SCAN'],scope['WORDPRESS']))
             return []
         for args,expected in [([],('',True,True)),(['--php-only'],('',False,False)),(['--wordpress'],('',True,True))]:
-            with patch.object(scope['sys'],'argv',['guard']+args), patch.dict(scope,{'inspect':inspect,'print_platform':lambda:None,'detect_backend':lambda:'nginx','cpu':lambda:None,'managed_profiles':lambda d:[],'state_setup':lambda:self.fail('unexpected write')}):
+            with patch.object(scope['sys'],'argv',['guard']+args), patch.dict(scope,{'inspect':inspect,'print_platform':lambda:None,'detect_backend':lambda:'nginx','cpu':lambda:None,'managed_profiles':lambda d:[],'tty_choice':lambda p:'','state_setup':lambda:self.fail('unexpected write')}):
                 scope['main']()
             self.assertEqual(seen[-1],expected)
     def test_multiple_candidates_no_implicit_choice(self):
@@ -212,7 +358,7 @@ class Tests(unittest.TestCase):
         result={'domain':'example.test','selected':[{'ua':UA,'route':'/viewforum.php','dynamic':150}], 'crawlers':[], 'total':150,'dynamic':150}
         plan=('hash',[],[])
         for argv in (['guard'],['guard','--apply'],['guard','--dry-run']):
-            with patch.dict(scope,{'inspect':lambda d:[(150,result)],'preflight':lambda *a:plan,'show_plan':lambda *a:None,'confirm':lambda:False}), patch.object(os,'geteuid',return_value=0), patch.object(scope['sys'],'argv',argv), patch.dict(scope,{'state_setup':lambda:self.fail('state write without approval'),'apply':lambda *a,**kw:self.fail('apply without approval')}):
+            with patch.dict(scope,{'inspect':lambda d:[(150,result)],'preflight':lambda *a:plan,'show_plan':lambda *a:None,'confirm':lambda:False,'tty_choice':lambda p:'1','managed_profiles':lambda d:[],'cpu':lambda:None,'POLICY':'rate'}), patch.object(os,'geteuid',return_value=0), patch.object(scope['sys'],'argv',argv), patch.dict(scope,{'state_setup':lambda:self.fail('state write without approval'),'apply':lambda *a,**kw:self.fail('apply without approval')}):
                 scope['main']()
     def test_no_write_when_preview_stale(self):
         with patch.dict(scope,{'preflight':lambda *a:('changed',[],[]),'atomic_new':lambda *a:self.fail('write with stale preview')}):

@@ -1,3 +1,42 @@
+# Server Guard 0.11.0 — быстрый анализ и интерактивное управление
+
+**Перед применением на рабочем сайте проверьте план и режим наблюдения.** Это локальная защита HTTP, не гарантия против всех DDoS.
+
+- `--quick`: current 5-minute sample only; skip costly historical windows. `--scan-seconds 30`: soft live-analysis budget (20 s default), 5–120 s; an incomplete scan cannot apply a policy. Kernel/filesystem stalls and external preflight/probe commands are not covered by this budget.
+- FastPanel frontend and backend filenames resolve to the actual domain, frontend preferred. One log per domain, not double counting the proxy/backend. An absent frontend is not silently selected in explicit proxy mode.
+- `--proxy-ip`: operator supplies a known reverse proxy IPv4 as it appears in the frontend log. Candidate selection uses repeated exact PHP paths, exact User-Agent, GET/HEAD and frequency/concentration instead of requiring many logged IPs. Does not read untrusted forwarding headers, configure real-IP trust or block a proxy.
+- Common authentication, registration, messaging, administrative and payment paths are excluded from this proxy heuristic. Unknown applications can still have sensitive custom routes; review the plan. A User-Agent is not a verified identity.
+- FastPanel: for recognized dedicated site files and redirect blocks, generate a separate, host-scoped HTTP-level Nginx include. No edits to existing vhosts or anti-bot maps. Existing unmanaged rate-limit directives conservatively prevent integration. Multiple verified FastPanel profiles may be active concurrently in the same mode (all observe or all enforce), with separate per-domain buckets and one reference-counted shared settings file. Removing one profile does not remove another; the shared file is removed with the last profile. Mixed modes are refused. Unknown layout, unsupported listeners, unhealthy origin probes or failed configuration checks refuse/roll back.
+- Proxy enforcement needs an explicit rate and interactive approval. A shared bucket caps **matching traffic**, not each visitor; legitimate users matching the signature may be affected. Use observation first. Nginx older than 1.17.1 may not support observation; config testing must succeed before reload.
+
+## Запуск без параметров
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-guard/main/server_guard.sh -o /root/server_guard.sh
+bash -n /root/server_guard.sh && bash /root/server_guard.sh
+```
+
+По умолчанию анализирует свежие доменные логи за 5 минут с мягким бюджетом 20 секунд, затем показывает CPU, кандидатов и меню. Ввод через /dev/tty; Enter, EOF или 0 не вносят изменений. 1 — выбрать сайт и установить защиту, 2 — снять только управляемый профиль, 3 — наблюдение, 4 — анализ известного обратного прокси (подтвердить адрес и выбрать режим). Применение и снятие требуют дополнительного Y/N. Защита уже установленных доменов не перезаписывается. Если анализ неполный, установка недоступна, но снятие остается доступным. Для немедленного снятия используйте `--rollback DOMAIN`, без сканирования. `--deep-scan` включает более затратный исторический анализ. Для автоматизации сохранены прежние CLI-флаги.
+
+## Quick workflow (replace examples)
+
+```bash
+bash server_guard.sh --dry-run --quick --domain example.test --proxy-ip 192.0.2.10
+# Configuration change, but no rejection:
+bash server_guard.sh --apply --observe --rate 2 --domain example.test --proxy-ip 192.0.2.10
+# Review actual proxy traffic and Nginx error log, then remove observation:
+bash server_guard.sh --rollback example.test
+# Only with operator approval and a rate chosen for the site:
+bash server_guard.sh --apply --rate 2 --domain example.test --proxy-ip 192.0.2.10
+bash server_guard.sh --rollback example.test
+```
+
+To protect multiple FastPanel vhosts, repeat the explicit per-domain command in the same mode. Roll back each observed profile before switching to enforcement. No unrelated or unmanaged limit_req rules are overwritten.
+
+For expiry use the existing `--ttl` with the matching installed expiry worker or explicitly configured external expiry. No client server is modified by building/testing this branch. Normal-origin probes are not proof that the upstream proxy is correctly passing client addresses; verify the edge separately. See [NGINX rate limiting](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html) (empty key, inheritance, observation), [NGINX Real IP](https://nginx.org/en/docs/http/ngx_http_realip_module.html), [BunkerWeb](https://github.com/bunkerity/bunkerweb) and [CrowdSec](https://github.com/crowdsecurity/crowdsec) for architectural references. The [CrowdSec aggressive non-static crawl scenario](https://github.com/crowdsecurity/hub/blob/master/scenarios/crowdsecurity/http-crawl-non_statics.yaml) informs the traffic-grouping approach; [BunkerWeb](https://github.com/bunkerity/bunkerweb) informs the separated HTTP/site policy design. The code uses native Nginx features and original logic, without vendoring AGPL-licensed BunkerWeb source into this MIT project.
+
+---
+
 # Server Guard v0.10.1 (beta)
 
 Оперативная диагностика и точечное смягчение HTTP-флуда на Linux. Самостоятельная реализация, вдохновлённая подходами Nginx Ultimate Bad Bot Blocker, Fail2Ban и CrowdSec. Не является WAF, защитой канала от объёмных DDoS или заменой CDN.
