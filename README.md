@@ -1,13 +1,22 @@
-# Server Guard 0.11.0-rc2 — reverse proxy and FastPanel (release candidate)
+# Server Guard 0.11.0 — быстрый анализ и интерактивное управление
 
-**Do not replace a production installation before reviewing the CI results and testing a staging vhost.** This is an opt-in mitigation, not a guarantee of DDoS protection.
+**Перед применением на рабочем сайте проверьте план и режим наблюдения.** Это локальная защита HTTP, не гарантия против всех DDoS.
 
-- `--quick`: current 5-minute sample only; skip costly historical windows. `--scan-seconds 30`: soft live-analysis budget, 5–120 s; an incomplete scan cannot apply a policy. Kernel/filesystem stalls and external preflight/probe commands are not covered by this budget.
+- `--quick`: current 5-minute sample only; skip costly historical windows. `--scan-seconds 30`: soft live-analysis budget (20 s default), 5–120 s; an incomplete scan cannot apply a policy. Kernel/filesystem stalls and external preflight/probe commands are not covered by this budget.
 - FastPanel frontend and backend filenames resolve to the actual domain, frontend preferred. One log per domain, not double counting the proxy/backend. An absent frontend is not silently selected in explicit proxy mode.
 - `--proxy-ip`: operator supplies a known reverse proxy IPv4 as it appears in the frontend log. Candidate selection uses repeated exact PHP paths, exact User-Agent, GET/HEAD and frequency/concentration instead of requiring many logged IPs. Does not read untrusted forwarding headers, configure real-IP trust or block a proxy.
 - Common authentication, registration, messaging, administrative and payment paths are excluded from this proxy heuristic. Unknown applications can still have sensitive custom routes; review the plan. A User-Agent is not a verified identity.
 - FastPanel: for recognized dedicated site files and redirect blocks, generate a separate, host-scoped HTTP-level Nginx include. No edits to existing vhosts or anti-bot maps. Existing unmanaged rate-limit directives conservatively prevent integration. Multiple verified FastPanel profiles may be active concurrently in the same mode (all observe or all enforce), with separate per-domain buckets and one reference-counted shared settings file. Removing one profile does not remove another; the shared file is removed with the last profile. Mixed modes are refused. Unknown layout, unsupported listeners, unhealthy origin probes or failed configuration checks refuse/roll back.
 - Proxy enforcement needs an explicit rate and interactive approval. A shared bucket caps **matching traffic**, not each visitor; legitimate users matching the signature may be affected. Use observation first. Nginx older than 1.17.1 may not support observation; config testing must succeed before reload.
+
+## Запуск без параметров
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-guard/main/server_guard.sh -o /root/server_guard.sh
+bash -n /root/server_guard.sh && bash /root/server_guard.sh
+```
+
+По умолчанию анализирует свежие доменные логи за 5 минут с мягким бюджетом 20 секунд, затем показывает CPU, кандидатов и меню. Ввод через /dev/tty; Enter, EOF или 0 не вносят изменений. 1 — выбрать сайт и установить защиту, 2 — снять только управляемый профиль, 3 — наблюдение, 4 — анализ известного обратного прокси (подтвердить адрес и выбрать режим). Применение и снятие требуют дополнительного Y/N. Защита уже установленных доменов не перезаписывается. Если анализ неполный, установка недоступна, но снятие остается доступным. Для немедленного снятия используйте `--rollback DOMAIN`, без сканирования. `--deep-scan` включает более затратный исторический анализ. Для автоматизации сохранены прежние CLI-флаги.
 
 ## Quick workflow (replace examples)
 

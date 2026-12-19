@@ -12,7 +12,34 @@ def line(ip, ua=UA,path='/viewforum.php?token=hidden',status='200',stamp=STAMP):
     return '%s - - [%s] "GET %s HTTP/1.1" %s 100 "-" "%s"'%(ip,stamp,path,status,ua)
 class Tests(unittest.TestCase):
     def setUp(self):
-        scope.update(BACKEND='nginx',POLICY='block',RATE=5,ALLOW=[],TTL=0,EXTRA_INCLUDE=None,EXTRA_LOG=None,VERIFY_DNS=False,CF_CHECK=False,EXTERNAL_EXPIRY=False,WORDPRESS=False,OBSERVE=False,HISTORY=None,AUTO_SCAN=False,VERBOSE=True,PROXY_IP=None,QUICK=False,SCAN_SECONDS=30,SCAN_PARTIAL=False)
+        scope.update(BACKEND='nginx',POLICY='block',RATE=5,ALLOW=[],TTL=0,EXTRA_INCLUDE=None,EXTRA_LOG=None,VERIFY_DNS=False,CF_CHECK=False,EXTERNAL_EXPIRY=False,WORDPRESS=False,OBSERVE=False,HISTORY=None,AUTO_SCAN=False,VERBOSE=True,PROXY_IP=None,QUICK=False,SCAN_SECONDS=20,SCAN_PARTIAL=False,MENU_HINTS=[])
+    def test_menu_default_exit_and_no_candidate(self):
+        for choice in ('','0','1','3','nonsense'):
+            with patch.dict(scope,{'tty_choice':lambda p:choice,'managed_profiles':lambda d:[],'state_setup':lambda:self.fail('unexpected write')}):
+                self.assertIsNone(scope['interactive_menu']('',[],True))
+    def test_menu_select_install_observe_and_partial_scan(self):
+        data={'domain':'example.test','selected':[],'crawlers':[]}
+        for action,want in [('1',False),('3',True)]:
+            with patch.dict(scope,{'tty_choice':lambda p:action,'managed_profiles':lambda d:[],'POLICY':'rate','BACKEND':'nginx','state_setup':lambda:self.fail('menu must not write')}):
+                self.assertEqual(scope['interactive_menu']('',[(100,data)],True),data)
+                self.assertEqual(scope['OBSERVE'],want)
+        with patch.dict(scope,{'SCAN_PARTIAL':True,'tty_choice':lambda p:'1','managed_profiles':lambda d:[]}):
+            self.assertIsNone(scope['interactive_menu']('',[(100,data)],True))
+    def test_menu_remove_only_owned_and_confirmed(self):
+        profile=('example.test',{'domain':'example.test','files':[['/tmp/owned','text']]},'snapshot')
+        for confirm,expected in [('n',[]),('y',['example.test'])]:
+            choices=['2',confirm]; removed=[]
+            with patch.dict(scope,{'tty_choice':lambda p:choices.pop(0),'managed_profiles':lambda d:[profile],'state_setup':lambda:os.open('/dev/null',os.O_RDONLY),'rollback':removed.append}):
+                self.assertIsNone(scope['interactive_menu']('',[],True))
+            self.assertEqual(removed,expected)
+    def test_menu_proxy_explicit_confirmation(self):
+        candidate={'domain':'example.test','selected':[],'crawlers':[]}
+        for confirm in ('n','y'):
+            choices=['4','1',confirm]+(['3'] if confirm=='y' else [])
+            with patch.dict(scope,{'MENU_HINTS':[(500,'example.test','192.0.2.10')],'tty_choice':lambda p:choices.pop(0),'managed_profiles':lambda d:[],'inspect':lambda d:[(100,candidate)],'BACKEND':'nginx','POLICY':'rate','state_setup':lambda:self.fail('menu must not write')}):
+                got=scope['interactive_menu']('',[],True)
+                self.assertEqual(got,candidate if confirm=='y' else None)
+                self.assertEqual(scope['PROXY_IP'],'192.0.2.10' if confirm=='y' else None)
     def test_proxy_exact_endpoint_candidates(self):
         peer='192.0.2.10'
         rows=[line(peer,path='/index.php?secret=hidden') for _ in range(160)]
@@ -211,7 +238,7 @@ class Tests(unittest.TestCase):
             seen.append((domain,scope['AUTO_SCAN'],scope['WORDPRESS']))
             return []
         for args,expected in [([],('',True,True)),(['--php-only'],('',False,False)),(['--wordpress'],('',True,True))]:
-            with patch.object(scope['sys'],'argv',['guard']+args), patch.dict(scope,{'inspect':inspect,'print_platform':lambda:None,'detect_backend':lambda:'nginx','cpu':lambda:None,'managed_profiles':lambda d:[],'state_setup':lambda:self.fail('unexpected write')}):
+            with patch.object(scope['sys'],'argv',['guard']+args), patch.dict(scope,{'inspect':inspect,'print_platform':lambda:None,'detect_backend':lambda:'nginx','cpu':lambda:None,'managed_profiles':lambda d:[],'tty_choice':lambda p:'','state_setup':lambda:self.fail('unexpected write')}):
                 scope['main']()
             self.assertEqual(seen[-1],expected)
     def test_multiple_candidates_no_implicit_choice(self):
@@ -331,7 +358,7 @@ class Tests(unittest.TestCase):
         result={'domain':'example.test','selected':[{'ua':UA,'route':'/viewforum.php','dynamic':150}], 'crawlers':[], 'total':150,'dynamic':150}
         plan=('hash',[],[])
         for argv in (['guard'],['guard','--apply'],['guard','--dry-run']):
-            with patch.dict(scope,{'inspect':lambda d:[(150,result)],'preflight':lambda *a:plan,'show_plan':lambda *a:None,'confirm':lambda:False}), patch.object(os,'geteuid',return_value=0), patch.object(scope['sys'],'argv',argv), patch.dict(scope,{'state_setup':lambda:self.fail('state write without approval'),'apply':lambda *a,**kw:self.fail('apply without approval')}):
+            with patch.dict(scope,{'inspect':lambda d:[(150,result)],'preflight':lambda *a:plan,'show_plan':lambda *a:None,'confirm':lambda:False,'tty_choice':lambda p:'1','managed_profiles':lambda d:[],'cpu':lambda:None,'POLICY':'rate'}), patch.object(os,'geteuid',return_value=0), patch.object(scope['sys'],'argv',argv), patch.dict(scope,{'state_setup':lambda:self.fail('state write without approval'),'apply':lambda *a,**kw:self.fail('apply without approval')}):
                 scope['main']()
     def test_no_write_when_preview_stale(self):
         with patch.dict(scope,{'preflight':lambda *a:('changed',[],[]),'atomic_new':lambda *a:self.fail('write with stale preview')}):

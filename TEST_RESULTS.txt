@@ -1,3 +1,6 @@
+0.11.0: unified interactive menu and default quick scan; verify final commit in GitHub Actions before release.
+0.11.0-rc2: all six CI jobs passed, including AlmaLinux 8; https://github.com/lyfreedomitsme/server-guard/actions/runs/50486236969
+
 0.11.0-rc2: added multi-domain shared settings tests and AlmaLinux 8 matrix; verify this commit in GitHub Actions before release.
 0.11.0-rc1: existing CI matrix completed successfully: https://github.com/lyfreedomitsme/server-guard/actions/runs/50485573787
 

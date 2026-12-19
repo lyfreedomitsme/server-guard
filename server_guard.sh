@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Server Guard 0.11.0-rc2 — Linux / Bash 4.2+ / Python 2.7 or 3
+# Server Guard 0.11.0 — Linux / Bash 4.2+ / Python 2.7 or 3
 set -o pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C PYTHONIOENCODING=utf-8
 if command -v python3 >/dev/null 2>&1; then PY=python3
@@ -11,7 +11,7 @@ exec "$PY" - "$@" <<'PY'
 from __future__ import print_function
 import argparse, calendar, collections, datetime, errno, fcntl, glob, hashlib
 import json, os, re, stat, subprocess, sys, tempfile, time, socket, fnmatch
-VERSION = '0.11.0-rc2'
+VERSION = '0.11.0'
 BACKEND = 'nginx'
 POLICY = 'block'
 RATE = 5
@@ -35,8 +35,9 @@ HISTORY_MAX_LINES = 500000
 SEARCH_LIMIT = 12
 PROXY_IP = None
 QUICK = False
-SCAN_SECONDS = 30
+SCAN_SECONDS = 20
 SCAN_PARTIAL = False
+MENU_HINTS = []
 def monotonic_now():
     return getattr(time, 'monotonic', time.time)()
 STATE = '/var/lib/server-guard'
@@ -339,11 +340,14 @@ def earlier_sample(lines,now,deadline=None):
     finally: HISTORY=old
 
 def inspect(domain):
-    global SCAN_PARTIAL
-    SCAN_PARTIAL=False
+    global SCAN_PARTIAL,MENU_HINTS
+    SCAN_PARTIAL=False; MENU_HINTS=[]
     deadline=None if HISTORY else monotonic_now()+SCAN_SECONDS
     now=int(time.time()); best={}; dns_cache={}; checked=0; warnings=0; older_hits=0
     logs=discover_logs(domain,now)
+    if QUICK and not HISTORY:
+        print('Быстрый анализ: %d доменных логов, последние 5 минут, бюджет %d сек.'%(len(logs),SCAN_SECONDS))
+        sys.stdout.flush()
     for _,d,p in logs:
         if deadline is not None and monotonic_now()>=deadline:
             SCAN_PARTIAL=True; break
@@ -363,6 +367,12 @@ def inspect(domain):
         errors=sum(n for c,n in result['codes'].items() if c.startswith('5'))
         signals=result['signals']
         warnings+=bool(score or signals)
+        if not HISTORY and not PROXY_IP and result['hot_ips']:
+            ip,n=result['hot_ips'][0]
+            parsed=ip_bytes(ip)
+            if parsed and parsed[0]==socket.AF_INET and n>=120 and n*2>=result['dynamic']:
+                MENU_HINTS.append((n,d,ip))
+        if QUICK: sys.stdout.flush()
         if AUTO_SCAN and not HISTORY:
             print('\n=== %s | %s ==='%(d,'WordPress markers detected' if result['wp_hint'] else 'generic public routes (CMS not confirmed)'))
             print('Запросы за 5 мин: %d | потенциально динамические: %d | ошибки 5xx: %d | 404: %d'%(result['total'],result['dynamic'],errors,result['codes'].get('404',0)))
@@ -417,6 +427,7 @@ def inspect(domain):
         print('Проверено доменов: %d | с признаками аномалий: %d | с текущими кандидатами защиты: %d | с недавними признаками: %d'%(checked,warnings,len(best),older_hits))
         if not checked: print('Нет доступных свежих доменных логов; это не подтверждает отсутствие флуда.')
         print('Ограниченная выборка HTTP; не проверяет весь сетевой трафик. Отдельные IP/пути/404/методы — диагностика, не автоматический бан.')
+    MENU_HINTS.sort(key=lambda x:(-x[0],x[1],x[2]))
     return sorted(best.values(),key=lambda x:(-x[0],x[1]['domain']))
 
 def trusted_dir(p):
@@ -953,6 +964,88 @@ def repeat_menu(profiles):
     finally: os.close(lock)
     return False
 
+def choose_number(prompt,size):
+    value=tty_choice(prompt)
+    if not value.isdigit() or len(value)>9 or not 1<=int(value)<=size: return None
+    return int(value)-1
+
+def menu_remove(profiles):
+    global RUN_RESULT
+    if not profiles:
+        print('Нет управляемой защиты для снятия.'); return
+    show_managed(profiles)
+    index=0 if len(profiles)==1 else choose_number('Номер профиля (Enter = отмена): ',len(profiles))
+    if index is None: return
+    name,data,checksum=profiles[index]
+    print('Снять только защиту Server Guard:',name)
+    for entry in data['files']: print('  REMOVE',entry[0])
+    if 'shared' in data: print('Общие настройки сохраняются, пока есть другие управляемые профили.')
+    if tty_choice('Снять защиту этого сайта? [y/N]: ') not in ('y','yes'):
+        print('Отменено.'); return
+    lock=state_setup()
+    try:
+        current=managed_profiles(name)
+        if not current or current[0][2]!=checksum: fail('Managed state changed since selection; rerun')
+        rollback(name)
+    finally: os.close(lock)
+
+def interactive_menu(domain,candidates,proxy_allowed):
+    global OBSERVE,PROXY_IP,QUICK,RUN_RESULT
+    profiles=managed_profiles(domain)
+    if profiles:
+        print('\n=== УСТАНОВЛЕННАЯ ЗАЩИТА ===')
+        show_managed(profiles)
+    installed=set(x[0] for x in profiles)
+    available=[x for x in candidates if x[1]['domain'] not in installed] if not SCAN_PARTIAL else []
+    print('\n=== SERVER GUARD | ДЕЙСТВИЯ ===')
+    print('1) Установить защиту (%d кандидатов)'%len(available))
+    print('2) Снять защиту (%d профилей)'%len(profiles))
+    print('3) Наблюдение без блокировок')
+    if proxy_allowed: print('4) Анализ сайта за обратным прокси')
+    print('0) Выход без изменений [по умолчанию]')
+    action=tty_choice('Выберите действие [0/1/2/3/4]: ')
+    if action=='2':
+        menu_remove(profiles); return None
+    if action=='4' and proxy_allowed:
+        print('IP из лога может принадлежать прокси, NAT или посетителю. Подтвердите его назначение самостоятельно.')
+        hints=[h for h in MENU_HINTS if h[1] not in installed][:10]
+        for i,(n,d,ip) in enumerate(hints,1):
+            print('%d) %s | IP в логе %s | %d запросов'%(i,d,ip,n))
+        print('m) Указать домен и IP вручную')
+        value=tty_choice('Выберите сайт (номер/m, Enter = отмена): ')
+        if value=='m':
+            target=domain or tty_choice('Домен: ')
+            peer=tty_choice('IPv4 известного обратного прокси из frontend-лога: ')
+        elif value.isdigit() and len(value)<=9 and 1<=int(value)<=len(hints):
+            _,target,peer=hints[int(value)-1]
+        else: return None
+        parsed=ip_bytes(peer)
+        if (not valid_domain(target) or (domain and target!=domain) or target in installed
+                or not parsed or parsed[0]!=socket.AF_INET or socket.inet_ntop(socket.AF_INET,parsed[1])!=peer
+                or (EXTRA_LOG and EXTRA_LOG.endswith('-backend.access.log'))):
+            print('Недопустимый домен/IP, backend-лог или уже установленная защита.'); return None
+        if tty_choice('Подтверждаете, что '+peer+' — обратный прокси этого сайта? [y/N]: ') not in ('y','yes'): return None
+        PROXY_IP=peer; QUICK=True
+        available=inspect(target)
+        if SCAN_PARTIAL or not available:
+            print('Нет завершенного анализа с подходящими профилями; изменений нет.'); return None
+        print('1) Ограничение запросов (429)')
+        print('3) Наблюдение без блокировок (рекомендуется первым)')
+        print('0) Выход')
+        action=tty_choice('Выберите режим [0/1/3]: ')
+    if action not in ('1','3'): return None
+    if action=='3' and (BACKEND!='nginx' or POLICY!='rate'):
+        print('Наблюдение доступно только для Nginx rate policy.'); return None
+    if not available:
+        print('Нет безопасных текущих кандидатов для установки.'); return None
+    OBSERVE=action=='3'
+    print('\n=== ВЫБОР САЙТА ===')
+    for i,(score,item) in enumerate(available,1):
+        print('%d) %s | совпавших запросов: %d'%(i,item['domain'],score))
+    index=0 if len(available)==1 else choose_number('Номер сайта (Enter = отмена): ',len(available))
+    if index is None: return None
+    return available[index][1]
+
 def preflight(domain,profiles,crawlers):
     if PROXY_IP and BACKEND!='nginx': fail('Proxy profile requires Nginx')
     if WORDPRESS and (BACKEND!='nginx' or POLICY!='rate'): fail('Public route automatic protection requires Nginx rate policy; use --php-only for legacy Apache support')
@@ -1010,13 +1103,16 @@ def show_plan(result,crawlers,plan):
     if plan is not None:
         _,targets,files=plan
         for path,body in files:
-            print('CREATE (no overwrite):',path); print(decode(body).rstrip())
+            print('CREATE (no overwrite):',path)
+            if VERBOSE: print(decode(body).rstrip())
         print('Origin probes:',', '.join('%s:%d'%listener for _,listener in targets))
     print('State file:',manifest(result['domain']))
     print('Actions after approval: verify configuration again, create managed files, test and reload '+BACKEND+', probe responses, compare CPU, rollback on failed checks.')
     print('POLICY:',POLICY,'shared matched-profile rate='+str(RATE)+'r/s' if POLICY=='rate' else 'HTTP 403','allowlist='+','.join(ALLOW),'ttl='+str(TTL)+'s')
     if TTL: print('Expiry: timer checked before apply; with --external-expiry operator must run --monitor --expire or --expire-only. Rules remain until cleanup succeeds.')
     print('Scope: one vhost; browser signatures on classified dynamic routes; crawlers '+('on classified public routes' if WORDPRESS else 'on that vhost')+'. Rollback: --rollback '+result['domain'])
+    if not PROXY_IP:
+        for g in result['selected']: print('  MATCH',g.get('route','/'),'requests='+str(g.get('requests',0)),'UA='+g['ua'])
     if PROXY_IP:
         print('PROXY SCOPE: exact effective server/host, logged address, UA and GET/HEAD PHP endpoint; one shared bucket. No proxy IP block or real-IP trust changes.')
         print('Ordinary users with matching signatures can be rate limited. Origin probe does not validate traffic through the proxy.')
@@ -1034,7 +1130,7 @@ def confirm():
     # from stdin (curl pipe or redirected data); use the controlling terminal.
     try:
         with open('/dev/tty','r') as tty:
-            print('Apply the proposed changes? [y/N]: ',end='',file=sys.stderr)
+            print('Применить предложенные изменения? [y/N]: ',end='',file=sys.stderr)
             sys.stderr.flush()
             return tty.readline().strip().lower() in ('y','yes')
     except (IOError,OSError,KeyboardInterrupt):
@@ -1261,10 +1357,13 @@ def main():
     parser.add_argument('--sar-file',help='Optional local sysstat archive for historical CPU/load/RAM context (same UTC day)')
     parser.add_argument('--observe',action='store_true',help='Nginx limit_req_dry_run; requires --apply or --dry-run')
     parser.add_argument('--proxy-ip',help='Explicit IPv4 address seen in logs for a known reverse proxy; exact-route rate plan, never ban the proxy')
-    parser.add_argument('--quick',action='store_true',help='Skip historical lookback; current traffic only')
-    parser.add_argument('--scan-seconds',type=int,default=30,help='Soft time budget for live scan (5-120); incomplete scans cannot apply')
+    scan=parser.add_mutually_exclusive_group()
+    scan.add_argument('--quick',action='store_true',help='Current traffic only (default for interactive and dry-run)')
+    scan.add_argument('--deep-scan',action='store_true',help='Include historical lookback (more CPU/time)')
+    parser.add_argument('--scan-seconds',type=int,default=20,help='Soft time budget for live scan (5-120); incomplete scans cannot apply')
     args=parser.parse_args()
-    PROXY_IP=args.proxy_ip; QUICK=args.quick or bool(PROXY_IP); SCAN_SECONDS=args.scan_seconds; SCAN_PARTIAL=False
+    interactive=not any((args.apply,args.dry_run,args.rollback,args.monitor,args.expire_only,args.list,args.since,args.until))
+    PROXY_IP=args.proxy_ip; QUICK=args.quick or bool(PROXY_IP) or ((interactive or args.dry_run) and not args.deep_scan); SCAN_SECONDS=args.scan_seconds; SCAN_PARTIAL=False
     if not 5<=SCAN_SECONDS<=120: parser.error('--scan-seconds must be 5..120')
     if PROXY_IP:
         parsed=ip_bytes(PROXY_IP)
@@ -1328,12 +1427,7 @@ def main():
             except (GuardError,OSError,IOError): print('SYSSTAT unavailable')
         print('Historical report only; no current protection plan or configuration changes.')
         return
-    report_only=args.dry_run
-    if not (args.dry_run or args.apply or args.monitor or args.expire_only) and os.geteuid()==0:
-        profiles=managed_profiles(domain)
-        if profiles:
-            if not repeat_menu(profiles): return
-            report_only=True
+    report_only=args.dry_run or (interactive and os.geteuid()!=0)
     if args.expire_only: expire_managed(); return
     if args.monitor: monitor(domain,args.interval,args.expire); return
     if BACKEND=='auto': BACKEND=detect_backend()
@@ -1342,15 +1436,23 @@ def main():
     print('BACKEND',BACKEND,'POLICY',POLICY)
     print_platform()
     candidates=inspect(domain)
-    if SCAN_PARTIAL:
-        RUN_RESULT='Неполная выборка: изменения не внесены.'; return
-    if not candidates and not args.block_crawlers:
+    scan_completed=monotonic_now()
+    if interactive and os.geteuid()==0:
+        cpu()
+        result=interactive_menu(domain,candidates,BACKEND=='nginx' and POLICY=='rate' and AUTO_SCAN and not ALLOW and not EXTRA_INCLUDE)
+        if result is None: return
+        if PROXY_IP: scan_completed=monotonic_now()
+    else:
+        if SCAN_PARTIAL:
+            RUN_RESULT='Неполная выборка: изменения не внесены.'; return
+        result=None
+    if result is None and not candidates and not args.block_crawlers:
         if not PROXY_IP: print('If a known reverse proxy hides client addresses, use --dry-run --domain DOMAIN --proxy-ip LOG_IP; do not ban the shared proxy.')
         RUN_RESULT='Новых правил нет: подходящие текущие кандидаты не обнаружены.'
         print('Нет подходящего текущего профиля защиты. Изменения не внесены.'); cpu()
         if AUTO_SCAN: print('При повторении нагрузки запустите --monitor --interval 30 (только наблюдение) или повторите анализ.')
         return
-    if len(candidates)>1:
+    if result is None and len(candidates)>1:
         print('Кандидаты защиты (выберите один домен; планы не объединяются автоматически):')
         for i,(_,candidate) in enumerate(candidates,1): print('%d) %s — %d совпавших запросов'%(i,candidate['domain'],candidates[i-1][0]))
         if report_only or os.geteuid()!=0 or args.yes:
@@ -1359,9 +1461,15 @@ def main():
         choice=tty_choice('Номер домена (Enter = отмена): ')
         if not choice.isdigit() or len(choice)>9 or not 1<=int(choice)<=len(candidates): print('Отменено.'); return
         result=candidates[int(choice)-1][1]
-    else: result=candidates[0][1] if candidates else {'domain':domain,'selected':[],'crawlers':[]}
+    elif result is None: result=candidates[0][1] if candidates else {'domain':domain,'selected':[],'crawlers':[]}
     crawlers=KNOWN_CRAWLERS if args.block_crawlers else [g['name'] for g in result['crawlers']]
     if args.rate is None: RATE=adaptive_rate(result)
+    if interactive and PROXY_IP and not OBSERVE and args.rate is None:
+        print('Лимит общий для совпавших запросов, не для каждого посетителя. Возможны ложные срабатывания.')
+        value=tty_choice('Введите лимит 1-100 запросов/сек (предложение %d; Enter = отмена): '%RATE)
+        if not value.isdigit() or len(value)>3 or not 1<=int(value)<=100:
+            print('Отменено.'); return
+        RATE=int(value)
     plan=None
     try: plan=preflight(result['domain'],result['selected'],crawlers)
     except (GuardError,OSError,IOError) as e:
@@ -1373,6 +1481,9 @@ def main():
         print('PLAN ONLY; no changes.' if report_only else 'Root required to apply; no changes.'); return
     if AUTO_SCAN and not OBSERVE and POLICY=='rate': print('Будет ограничена частота только совпавших профилей; возможны ложные срабатывания. Для проверки без отклонения запросов используйте --apply --observe.')
     if not args.yes and not confirm(): RUN_RESULT='Защита не применена: подтверждение не получено.'; print('DECLINED; no configuration changed.'); return
+    if monotonic_now()-scan_completed>120:
+        RUN_RESULT='Анализ устарел; запустите повторно. Изменения не внесены.'
+        print(RUN_RESULT); return
     lock=state_setup()
     try: apply(result['domain'],result['selected'],crawlers,expected=plan)
     finally: os.close(lock)
