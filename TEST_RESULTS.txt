@@ -1,3 +1,62 @@
+0.18.0 — local pre-release checks
+
+83 tests passed as root in a disposable Debian 13 container with Python 3.13.5,
+Nginx 1.26.3 and Apache 2.4.72. Legacy checks passed on Python 2.7 and 3.
+Bash syntax, CLI version, SHA256SUMS and both standard benchmarks passed.
+
+Bounded offline replay
+- A 204,000-row local access log covers two completed minutes at 1,700 rps.
+  At 0.17.0 the 100,000-line tail lost the candidate. At 0.18.0 the group
+  contains exactly 100 addresses with 202,800 matching requests. The two
+  control addresses each made 600 requests. Separate process measurements
+  were about 35 versus 23 MiB peak RSS and 1.0 versus 1.5 s respectively.
+- python3 benchmark_guard.py --busy-log writes only a synthetic temporary log.
+  At offsets 0, 15, 30, 45 and 59 seconds, the reader processed 510,000 to
+  610,300 rows. Every run found 507,000 group requests in the preceding five
+  completed UTC minutes and excluded both controls. Elapsed time 2.88–3.23 s
+  per scan, process peak RSS 25,336 KiB. Timing and memory vary by host.
+
+Disposable, network-isolated Nginx, PHP-FPM 8.4.29 and SQLite lab
+- Two CPUs, 102 loopback source addresses, target 1,700 rps. Source addresses
+  came from local socket bindings. Nginx status and upstream status were
+  cross-checked against the client records. Generator skips were not sent.
+- After 34,000 requests over 20 s the CLI reported RAPID. Active application
+  returned 5 without a state file. After 188,700 further requests in 111 s
+  there were two completed UTC minutes with traffic. Both observation and
+  enforcement selected exactly 100 load addresses, excluding the visitor
+  at 5 rps on /index.php and the other control at 5 rps on /catalog.php.
+- Observation admitted all 33,982 sent requests in 20 s (18 skipped).
+  With a shared 100 rps limit, burst enabled and more expensive SQL queries,
+  31,215 of 33,415 load requests received HTTP 429. PHP saw 2,200 load
+  requests and all 200 controls. Actual total rate 1,680.7 rps (385 skipped).
+  Both rollbacks succeeded. All 10,200 requests after rollback reached PHP.
+- Final active rerun with --route /index.php and --shared-sources at 100 rps.
+  The input for selection was the same 204,000-row local log shifted to the
+  last two completed UTC minutes. The Nginx and PHP requests below were live.
+  Warm-up took 3 s (4,853 sent, 247 skipped). In the next 20 s the driver
+  sent 34,000 requests at 1,700 rps, with zero skips. Including response drain,
+  throughput was 1,699.1 rps. Nginx rejected 31,778 of 33,800 load requests
+  (94.02%). PHP served 2,022 load requests, 100/100 same-path controls and
+  100/100 catalog controls. Control p95 was 5.20 and 5.54 ms respectively.
+  After rollback all 10,200 requests reached PHP.
+
+Mixed application cost on two PHP-FPM pools
+- The heavy pool was pinned to one CPU, with an independent pool for the
+  catalog. The first run sent 123,080 requests in 72.4 s at 1,700 rps, with
+  zero skips and a one-minute load average of 14.39. Both paths triggered
+  RAPID. The busier catalog ranked first, despite p95 of 1.11 ms compared
+  with 86.84 ms for the heavy path. Request count cannot identify CPU cost.
+- After requiring a route choice, 83,216 requests in 49 s (84 skips) reached
+  LA1 14.58 on two CPUs. The CLI reported LOAD_PER_CPU=7.29 and returned 3
+  for the ambiguous plan. With --route /index.php it previewed only that path.
+  No rate rule was installed in either high-load mixed test. The load driver
+  stopped at the first sample at or above 14.25 to stay below the target of 15.
+
+The lab used an isolated systemctl adapter with real Nginx reloads. These are
+workload-specific checks. Real systemd, hosting panels, client identity behind
+proxies and production false-positive rates remain unverified. See ROADMAP.md
+and RELEASE_GATES.md.
+
 0.17.0 — local pre-release checks
 
 Debian 13, Python 3.13.5, Nginx 1.26.3, Apache 2.4.72. All 73 tests passed as root
