@@ -1,3 +1,5 @@
+0.11.0-rc1: regression tests added; execution results must be verified in GitHub Actions for the release-candidate commit. Prior results below are historical and do not certify this version.
+
 Server Guard v0.8.0 beta — verified regression results
 2026-12-15 UTC
 GitHub Actions run 49560234193 (commit 0689df95797a77560f8035e8df9d784263819441)

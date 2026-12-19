@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Server Guard 0.10.1 — Linux / Bash 4.2+ / Python 2.7 or 3
+# Server Guard 0.11.0-rc1 — Linux / Bash 4.2+ / Python 2.7 or 3
 set -o pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C PYTHONIOENCODING=utf-8
 if command -v python3 >/dev/null 2>&1; then PY=python3
@@ -11,7 +11,7 @@ exec "$PY" - "$@" <<'PY'
 from __future__ import print_function
 import argparse, calendar, collections, datetime, errno, fcntl, glob, hashlib
 import json, os, re, stat, subprocess, sys, tempfile, time, socket, fnmatch
-VERSION = '0.10.1'
+VERSION = '0.11.0-rc1'
 BACKEND = 'nginx'
 POLICY = 'block'
 RATE = 5
@@ -33,6 +33,12 @@ HISTORY = None
 HISTORY_MAX_BYTES = 128*1024*1024
 HISTORY_MAX_LINES = 500000
 SEARCH_LIMIT = 12
+PROXY_IP = None
+QUICK = False
+SCAN_SECONDS = 30
+SCAN_PARTIAL = False
+def monotonic_now():
+    return getattr(time, 'monotonic', time.time)()
 STATE = '/var/lib/server-guard'
 GLOBAL = '/etc/nginx/conf.d'
 MAX_FILES, MAX_BYTES, MAX_LINES, WINDOW = 40, 4*1024*1024, 10000, 300
@@ -145,6 +151,45 @@ def signal_summary(codes,total,all_ips,all_routes,ip_peaks,route_peaks,method_pe
         if wp_routes.get(kind,0)>=120: signals.append('SENSITIVE_ENDPOINT_TRAFFIC: %s %d requests'%(kind,wp_routes[kind]))
     return signals
 
+def proxy_candidates(lines, now):
+    # Explicit, operator-identified LOG address, not proof of client identity.
+    # No forwarded headers read; never use the shared address as a ban or sole key.
+    counts=collections.Counter(); minute_counts=collections.Counter()
+    ua_counts=collections.Counter(); ua_minutes=collections.Counter()
+    route_counts=collections.Counter(); cache={}
+    start,end=now-WINDOW,now+5
+    for line in lines:
+        m=LOG.match(line)
+        if not m: continue
+        ip,stamp,method,raw,code,ua=m.groups()
+        if ip!=PROXY_IP or method not in ('GET','HEAD') or not (code.startswith(('2','5')) or code=='499'): continue
+        if stamp not in cache: cache[stamp]=timestamp(stamp)
+        ts=cache[stamp]
+        if ts is None or not start<=ts<=end: continue
+        path=raw.split('?',1)[0]
+        if not ROUTE.match(path) or '//' in path: continue
+        if re.search(r'(?:^|/)(?:wp-admin|wp-json|admin|api|auth|login|logout|register|registration|reg|password|reset|send|chat|enter|checkout|payment|callback|webhook|xmlrpc|wp-login|wp-cron)(?:/|[.]php$)',path,re.I): continue
+        route_counts[path]+=1
+        if CRAWLER.search(ua) or not eligible_ua(ua): continue
+        key=(ua,path); minute=ts//60
+        counts[key]+=1; minute_counts[(key,minute)]+=1
+        ua_counts[ua]+=1; ua_minutes[(ua,minute)]+=1
+    total=sum(route_counts.values())
+    ua_peaks={}; route_peaks={}
+    for (ua,_),n in ua_minutes.items(): ua_peaks[ua]=max(ua_peaks.get(ua,0),n)
+    for (key,_),n in minute_counts.items(): route_peaks[key]=max(route_peaks.get(key,0),n)
+    selected=[]
+    for (ua,path),n in counts.items():
+        peak=route_peaks[(ua,path)]
+        # Repeated, dominant endpoint signature plus substantial UA volume.
+        # Heuristics only, not attribution or a guarantee against false positives.
+        if (n>=100 and peak>=25 and n*5>=route_counts[path]*4
+                and ua_counts[ua]>=240 and ua_peaks[ua]>=80
+                and ua_counts[ua]*5>=total):
+            selected.append({'ua':ua,'route':path,'requests':n,'dynamic':n,
+                             'ips':1,'peak':peak,'errors':0,'proxy':PROXY_IP})
+    return sorted(selected,key=lambda g:(-g['requests'],g['ua'],g['route']))[:8]
+
 def analyze(lines, now):
     total=0; dynamic=0; rejected=0; groups={}; named={}; codes=collections.Counter(); routes=collections.Counter(); cache={}; search_ips=collections.Counter(); hot_ips=collections.Counter(); methods=collections.Counter(); minute_codes=collections.Counter(); wp_routes=collections.Counter(); all_ips=collections.Counter(); all_routes=collections.Counter(); ip_minutes=collections.Counter(); route_minutes=collections.Counter(); method_minutes=collections.Counter(); ip_peaks={}; route_peaks={}; method_peaks={}; wp_hint=False; agent_counts=collections.Counter(); blank_agents=0
     start,end=HISTORY if HISTORY else (now-WINDOW,now+5)
@@ -217,8 +262,8 @@ def analyze(lines, now):
     return {'signals':signals,'wp_hint':wp_hint,'wp_routes':dict(wp_routes),'profiles':profiles[:12],'minutes':minutes,'total':total,'dynamic':dynamic,'rejected':rejected,'codes':dict(codes),'selected':selected[:12],'crawlers':crawlers,'search_ips':search_ips.most_common(SEARCH_LIMIT),'hot_ips':hot_ips.most_common(8),'methods':dict(methods)}
 
 def discover_logs(domain, now):
-    patterns=['/var/log/httpd/domains/*.log','/var/log/apache2/domains/*.log','/var/log/nginx/domains/*.log','/var/www/httpd-logs/*.access.log','/www/wwwlogs/*.log','/var/www/*/data/logs/*.access.log','/var/www/*/data/logs/*.log','/var/log/nginx/*.access.log','/var/log/nginx/*.log','/var/log/apache2/*.access.log','/var/log/httpd/*.access.log','/www/server/panel/vhost/logs/*.log','/var/log/fastpanel2/*.log']
-    found=[]; seen=set(); seen_domains=set()
+    patterns=['/var/log/httpd/domains/*.log','/var/log/apache2/domains/*.log','/var/log/nginx/domains/*.log','/var/www/httpd-logs/*.access.log','/www/wwwlogs/*.log','/var/www/*/data/logs/*.access.log','/var/www/*/data/logs/*.log','/var/log/nginx/*.access.log','/var/log/nginx/*.log','/var/log/apache2/*.access.log','/var/log/httpd/*.access.log','/www/server/panel/vhost/logs/*.log','/var/log/fastpanel2/*.log','/var/log/fastpanel2-sites/*/*.access.log']
+    found={}
     if EXTRA_LOG:
         st=os.stat(EXTRA_LOG)
         if not stat.S_ISREG(st.st_mode): fail('Custom log must be a regular file')
@@ -230,17 +275,32 @@ def discover_logs(domain, now):
             if name.endswith('.access.log'): d=name[:-11]
             elif name.endswith('.log'): d=name[:-4]
             else: continue
+            rank=1
+            if re.match(r'^/var/www/[^/]+/data/logs/',p) or p.startswith('/var/log/fastpanel2-sites/'):
+                if d.endswith('-frontend'): d=d[:-9]; rank=2
+                elif d.endswith('-backend'): d=d[:-8]; rank=0
             if not valid_domain(d) or (domain and d.lower()!=domain): continue
+            if PROXY_IP and rank==0: continue
             try:
                 st=os.stat(p)
                 if not stat.S_ISREG(st.st_mode) or st.st_mtime<now-(LOOKBACK if AUTO_SCAN else WINDOW)-60: continue
-                if (st.st_dev,st.st_ino) in seen or d.lower() in seen_domains: continue
-                seen.add((st.st_dev,st.st_ino)); seen_domains.add(d.lower()); found.append((st.st_mtime,d.lower(),p))
+                name=d.lower()
+                item=(rank,st.st_mtime,p)
+                if name not in found or item>found[name]: found[name]=item
             except OSError: continue
     if len(found)>MAX_FILES: print('WARNING: %d discovered domains; only %d freshest logs scanned; use --domain for others'%(len(found),MAX_FILES))
-    return sorted(found, reverse=True)[:MAX_FILES]
+    ordered=sorted(((mtime,d,p) for d,(_,mtime,p) in found.items()), reverse=True)
+    # Different paths (e.g. panel aliases) can refer to the same log inode.
+    unique=[]; seen=set()
+    for item in ordered:
+        try:
+            st=os.stat(item[2]); inode=(st.st_dev,st.st_ino)
+            if inode in seen: continue
+            seen.add(inode); unique.append(item)
+        except OSError: continue
+    return unique[:MAX_FILES]
 
-def earlier_sample(lines,now):
+def earlier_sample(lines,now,deadline=None):
     # Five-minute overlapping windows, advanced by one minute. Aggregate
     # errors are counted once; the strongest window per UA is retained.
     # No result from this function is ever used for a live protection plan.
@@ -259,6 +319,7 @@ def earlier_sample(lines,now):
             if ts is not None and start<=ts<=end: buckets[ts//60].append(line)
         best={}; bots={}
         for minute in range(start//60,end//60+1):
+            if deadline is not None and monotonic_now()>=deadline: break
             lo=max(start,minute*60); hi=min(end,minute*60+299)
             sample=[]
             for key in range(minute,minute+5): sample.extend(buckets.get(key,[]))
@@ -278,12 +339,23 @@ def earlier_sample(lines,now):
     finally: HISTORY=old
 
 def inspect(domain):
+    global SCAN_PARTIAL
+    SCAN_PARTIAL=False
+    deadline=None if HISTORY else monotonic_now()+SCAN_SECONDS
     now=int(time.time()); best={}; dns_cache={}; checked=0; warnings=0; older_hits=0
     logs=discover_logs(domain,now)
     for _,d,p in logs:
+        if deadline is not None and monotonic_now()>=deadline:
+            SCAN_PARTIAL=True; break
         try:
             lines=history_lines(p) if HISTORY else sample_file(p)
             result=analyze(lines,now)
+            if PROXY_IP:
+                result['selected']=proxy_candidates(lines,now)
+                result['crawlers']=[]
+                print('PROXY_CANDIDATES',d,len(result['selected']),'(operator supplied log IP; exact PHP endpoint, UA and method; no IP ban)')
+            if deadline is not None and monotonic_now()>=deadline:
+                SCAN_PARTIAL=True; break
         except (OSError, IOError): print('Unreadable log:',p); continue
         result['domain']=d; result['log']=p
         score=sum(g['requests'] for g in result['selected'])+sum(g['requests'] for g in result['crawlers'])
@@ -309,8 +381,8 @@ def inspect(domain):
             for signal in signals:
                 kind,detail=signal.split(': ',1)
                 print('  ВНИМАНИЕ:',signal_labels.get(kind,kind),'|',detail)
-            if not score and lines:
-                old=earlier_sample(lines,now)
+            if not score and lines and not QUICK and not PROXY_IP:
+                old=earlier_sample(lines,now,deadline)
                 old_errors=sum(n for c,n in old['codes'].items() if c.startswith('5'))
                 if old['selected'] or old['crawlers'] or old_errors>=10:
                     older_hits+=1
@@ -338,6 +410,8 @@ def inspect(domain):
                 if key not in dns_cache and len(dns_cache)<SEARCH_LIMIT: dns_cache[key]=verify_search(provider,ip)
                 print('SEARCH_DNS provider=%s ip=%s requests=%d status=%s (logged address only)'%(provider,ip,n,dns_cache.get(key,'not-checked-budget')))
         if score and (d not in best or score>best[d][0]): best[d]=(score,result)
+    if deadline is not None and monotonic_now()>=deadline: SCAN_PARTIAL=True
+    if SCAN_PARTIAL: print('WARNING: scan time budget reached; report is partial; no protection will be applied. Use --domain --quick or increase --scan-seconds.')
     if AUTO_SCAN and not HISTORY:
         print('\n=== ИТОГ ===')
         print('Проверено доменов: %d | с признаками аномалий: %d | с текущими кандидатами защиты: %d | с недавними признаками: %d'%(checked,warnings,len(best),older_hits))
@@ -432,6 +506,84 @@ def target_includes(dump,domain):
 def safe_regex(ua):
     if not eligible_ua(ua): fail('Unsafe UA profile')
     return ''.join('['+c+']' if c in '.()+ ' and c!=' ' else c for c in ua)
+
+def fastpanel_targets(dump,domain):
+    # Recognized FastPanel layout: create a host-scoped HTTP policy, never
+    # overwrite panel-owned vhosts/includes. Existing rate policies cause refusal.
+    allowed=re.compile(r'^/etc/nginx/fastpanel2-sites/[A-Za-z0-9_-]+/'+re.escape(domain)+r'[.]conf$')
+    targets=[]; have_application=False
+    for file,body in sections(dump):
+        blocks,_=nginx_server_blocks(body)
+        for direct in blocks:
+            names=[x[1:] for x in direct if x[0]=='server_name']
+            if not any(domain in n for n in names): continue
+            if not allowed.match(file) or len(names)!=1 or not names[0] or names[0][0]!=domain or not set(names[0]).issubset({domain,'www.'+domain}):
+                fail('Ambiguous or unsupported FastPanel vhost: '+file)
+            redirects=[x for x in direct if x[0]=='return' and len(x)>=2 and x[1] in ('301','302','307','308')]
+            if not redirects:
+                if [x for x in direct if x==['include',file[:-5]+'.includes']]!=[['include',file[:-5]+'.includes']]:
+                    fail('Expected dedicated FastPanel include missing: '+file)
+                have_application=True
+            listeners=[]
+            for x in direct:
+                if x[0]!='listen': continue
+                if len(x)<2 or 'default_server' in x[2:] or 'default' in x[2:]: fail('Unsupported FastPanel listener: '+file)
+                m=re.match(r'^(?:(\d{1,3}(?:\.\d{1,3}){3}|\*):)?(80|443)$',x[1])
+                if not m: fail('Unsupported FastPanel listener: '+file)
+                ip,port=m.groups()
+                listeners.append((ip if ip not in (None,'*','0.0.0.0') else '127.0.0.1',int(port)))
+            if not listeners: fail('No supported FastPanel listener: '+file)
+            targets.extend((file,l) for l in listeners)
+    if not targets or not have_application: fail('No dedicated FastPanel application vhost for '+domain)
+    if len(set(l for _,l in targets))!=len(targets): fail('Ambiguous FastPanel listeners')
+    return targets
+
+def rate_snippet(tag):
+    rows=['# Managed by Server Guard '+VERSION,'limit_req zone='+tag+'_zone burst='+str(max(2,RATE*2))+' nodelay;','limit_req_status 429;']
+    if OBSERVE: rows.append('limit_req_dry_run on;')
+    return rows
+
+def proxy_config_files(domain,profiles,targets,http_scope=False):
+    if not PROXY_IP or not profiles or POLICY!='rate' or ALLOW: fail('Proxy profile requires explicit IP, rate policy and exact routes')
+    tag='sg_'+hashlib.sha256(domain.encode('ascii')).hexdigest()[:16]
+    path=os.path.join(GLOBAL,'server-guard-'+tag[3:]+'.conf')
+    # Both effective server and requested host must match. Nonmatches have
+    # an empty key; the proxy address is a selector, not a per-user identity.
+    host=domain.replace('.', '[.]')
+    peer=PROXY_IP.replace('.', '[.]')
+    rows=['# Managed by Server Guard '+VERSION,
+          'map "$server_name:$host:$remote_addr:$request_method:$uri:$http_user_agent" $'+tag+'_key {',
+          '    default "";']
+    seen=set()
+    for g in profiles:
+        ua,route=g['ua'],g['route']
+        if g.get('proxy')!=PROXY_IP or not ROUTE.match(route) or not eligible_ua(ua): fail('Unsafe proxy profile')
+        if (ua,route) in seen: continue
+        seen.add((ua,route))
+        rows.append('    "~^(?:www[.])?'+host+':(?:www[.])?'+host+':'+peer+':(?:GET|HEAD):'+route.replace('.','[.]')+':'+safe_regex(ua)+'$" flood;')
+    rows+=['}','limit_req_zone $'+tag+'_key zone='+tag+'_zone:1m rate='+str(RATE)+'r/s;']
+    snippet=rate_snippet(tag)
+    if http_scope: rows+=snippet
+    files=[(path,('\n'.join(rows)+'\n').encode('ascii'))]
+    if not http_scope: files.extend((p,('\n'.join(snippet)+'\n').encode('ascii')) for p,_ in targets)
+    return files
+
+def fastpanel_config_files(domain,profiles,targets,crawlers):
+    if POLICY!='rate': fail('FastPanel no-overwrite adapter supports rate policy only')
+    if PROXY_IP: return proxy_config_files(domain,profiles,targets,True)
+    # Reuse the existing signature/exclusion/allowlist generator; scope its
+    # bucket to exact host plus effective server before HTTP inheritance.
+    tag='sg_'+hashlib.sha256(domain.encode('ascii')).hexdigest()[:16]
+    files=config_files(domain,profiles,[('unused',targets[0][1])],crawlers)
+    global_path,body=files[0]
+    old='limit_req_zone $'+tag+'_key '
+    scope_map='\n'.join(['map "$server_name:$host:$'+tag+'_key" $'+tag+'_scoped {','    default "";',
+                       '    "'+domain+':'+domain+':flood" flood;',
+                       '    "'+domain+':www.'+domain+':flood" flood;','}'])
+    body=decode(body)
+    if body.count(old)!=1: fail('Unexpected rate generator output')
+    body=body.replace(old,scope_map+'\nlimit_req_zone $'+tag+'_scoped ')
+    return [(global_path,(body+decode(files[1][1])).encode('ascii'))]
 
 def config_files(domain, profiles, targets, crawlers=()):
     key=hashlib.sha256(domain.encode('ascii')).hexdigest()[:16]
@@ -718,6 +870,7 @@ def repeat_menu(profiles):
     return False
 
 def preflight(domain,profiles,crawlers):
+    if PROXY_IP and BACKEND!='nginx': fail('Proxy profile requires Nginx')
     if WORDPRESS and (BACKEND!='nginx' or POLICY!='rate'): fail('Public route automatic protection requires Nginx rate policy; use --php-only for legacy Apache support')
     if OBSERVE and (BACKEND!='nginx' or POLICY!='rate'): fail('Observe mode requires Nginx rate policy')
     if TTL and not EXTERNAL_EXPIRY:
@@ -737,7 +890,13 @@ def preflight(domain,profiles,crawlers):
         fail('Existing limit_req policy detected; refusing to override inheritance. Use explicit --policy block or integrate manually.')
     if ALLOW and re.search(r'(?im)(?:^|[;{}])\s*(?:real_ip_header|set_real_ip_from|real_ip_recursive)\s+',dump):
         fail('IP allowlist with a configured proxy chain requires manual trust review; no automatic changes')
-    targets=target_includes(dump,domain); files=config_files(domain,profiles,targets,crawlers)
+    if PROXY_IP and (BACKEND!='nginx' or POLICY!='rate' or crawlers or ALLOW): fail('Proxy profile supports Nginx rate only')
+    if '/fastpanel2-sites/' in dump and re.search(r'(?m)^# configuration file /etc/nginx/fastpanel2-sites/[^/]+/'+re.escape(domain)+r'[.]conf:',dump):
+        targets=fastpanel_targets(dump,domain)
+        files=fastpanel_config_files(domain,profiles,targets,crawlers)
+    else:
+        targets=target_includes(dump,domain)
+        files=proxy_config_files(domain,profiles,targets) if PROXY_IP else config_files(domain,profiles,targets,crawlers)
     for p,_ in files:
         trusted_dir(os.path.dirname(p))
         if os.path.lexists(p): fail('Already exists: '+p+'; use --rollback first if managed')
@@ -773,6 +932,12 @@ def show_plan(result,crawlers,plan):
     print('POLICY:',POLICY,'shared matched-profile rate='+str(RATE)+'r/s' if POLICY=='rate' else 'HTTP 403','allowlist='+','.join(ALLOW),'ttl='+str(TTL)+'s')
     if TTL: print('Expiry: timer checked before apply; with --external-expiry operator must run --monitor --expire or --expire-only. Rules remain until cleanup succeeds.')
     print('Scope: one vhost; browser signatures on classified dynamic routes; crawlers '+('on classified public routes' if WORDPRESS else 'on that vhost')+'. Rollback: --rollback '+result['domain'])
+    if PROXY_IP:
+        print('PROXY SCOPE: exact effective server/host, logged address, UA and GET/HEAD PHP endpoint; one shared bucket. No proxy IP block or real-IP trust changes.')
+        print('Ordinary users with matching signatures can be rate limited. Origin probe does not validate traffic through the proxy.')
+        for g in result['selected']: print('  MATCH',g['route'],'requests='+str(g['requests']),'UA='+g['ua'])
+    if plan is not None and any('/fastpanel2-sites/' in p for p,_ in plan[1]):
+        print('FASTPANEL: new host-scoped HTTP include only; existing panel files untouched. Existing limit_req directives, including another managed policy, cause refusal.')
     if OBSERVE: print('OBSERVE: Nginx records excess matches but does not reject them. This is a real configuration change.')
     if POLICY=='rate': print('Coverage estimates matched traffic, not rejected traffic; burst allowance and timing affect the result.')
     if ALLOW: print('Allowlist exclusions are not subtracted from sample coverage.')
@@ -796,10 +961,12 @@ def apply(domain,profiles,crawlers,expected=None):
     plan=preflight(domain,profiles,crawlers)
     if expected is not None and plan!=expected: fail('Configuration changed after preview; run Server Guard again')
     _,targets,files=plan
+    strict_health=bool(PROXY_IP or any('/fastpanel2-sites/' in p for p,_ in targets))
     before={}
     for _,listener in targets:
         before[listener]=http_probe(domain,listener,'Mozilla/5.0','/')
         print('BEFORE',listener,before[listener])
+    if strict_health and any(x[0] not in '23' for x in before.values()): fail('Cannot confirm normal origin health before change; no changes made')
     before_cpu=cpu()
     if preflight(domain,profiles,crawlers)!=plan: fail('Configuration changed during probes; no changes made')
     path=manifest(domain)
@@ -971,7 +1138,7 @@ def integration_hint():
     print('Cloudflare: rules use UA/PHP matching, not CF-Connecting-IP. No real_ip trust settings are modified.')
 
 def main():
-    global BACKEND,POLICY,RATE,ALLOW,TTL,EXTRA_INCLUDE,EXTRA_LOG,VERIFY_DNS,CF_CHECK,EXTERNAL_EXPIRY,WORDPRESS,OBSERVE,HISTORY,AUTO_SCAN,VERBOSE,FINAL_REPORT,RUN_RESULT
+    global BACKEND,POLICY,RATE,ALLOW,TTL,EXTRA_INCLUDE,EXTRA_LOG,VERIFY_DNS,CF_CHECK,EXTERNAL_EXPIRY,WORDPRESS,OBSERVE,HISTORY,AUTO_SCAN,VERBOSE,FINAL_REPORT,RUN_RESULT,PROXY_IP,QUICK,SCAN_SECONDS,SCAN_PARTIAL
     FINAL_REPORT=False; RUN_RESULT='Изменения не внесены.'
     parser=argparse.ArgumentParser(description='Server Guard '+VERSION+' — bounded local HTTP flood mitigation')
     parser.add_argument('--version',action='version',version=VERSION)
@@ -1002,7 +1169,21 @@ def main():
     parser.add_argument('--until',help='Historical UTC end YYYY-MM-DDTHH:MM:SSZ; inclusive, report only')
     parser.add_argument('--sar-file',help='Optional local sysstat archive for historical CPU/load/RAM context (same UTC day)')
     parser.add_argument('--observe',action='store_true',help='Nginx limit_req_dry_run; requires --apply or --dry-run')
+    parser.add_argument('--proxy-ip',help='Explicit IPv4 address seen in logs for a known reverse proxy; exact-route rate plan, never ban the proxy')
+    parser.add_argument('--quick',action='store_true',help='Skip historical lookback; current traffic only')
+    parser.add_argument('--scan-seconds',type=int,default=30,help='Soft time budget for live scan (5-120); incomplete scans cannot apply')
     args=parser.parse_args()
+    PROXY_IP=args.proxy_ip; QUICK=args.quick or bool(PROXY_IP); SCAN_SECONDS=args.scan_seconds; SCAN_PARTIAL=False
+    if not 5<=SCAN_SECONDS<=120: parser.error('--scan-seconds must be 5..120')
+    if PROXY_IP:
+        parsed=ip_bytes(PROXY_IP)
+        if (not parsed or parsed[0]!=socket.AF_INET or socket.inet_ntop(socket.AF_INET,parsed[1])!=PROXY_IP
+                or not args.domain or not (args.dry_run or args.apply) or args.yes
+                or args.policy=='block' or args.backend=='apache' or args.allow or args.block_crawlers
+                or args.since or args.until or args.php_only or args.wordpress or args.include):
+            parser.error('--proxy-ip requires one canonical IPv4, explicit --domain and --dry-run or --apply; Nginx rate only, no automatic approval, allowlist or history')
+        if args.log and args.log.endswith('-backend.access.log'): parser.error('Proxy mode requires a frontend access log')
+        if args.apply and not args.observe and args.rate is None: parser.error('Proxy enforcement requires explicit --rate; first use --apply --observe')
     AUTO_SCAN=not (args.php_only or args.block_crawlers); WORDPRESS=args.wordpress or AUTO_SCAN; VERBOSE=args.verbose or not AUTO_SCAN; OBSERVE=args.observe; HISTORY=None
     if args.since or args.until:
         if not (args.since and args.until and args.domain and args.log) or args.apply or args.monitor or args.rollback or args.expire_only or args.list or args.yes or args.observe or args.ttl or args.block_crawlers:
@@ -1070,7 +1251,10 @@ def main():
     print('BACKEND',BACKEND,'POLICY',POLICY)
     print_platform()
     candidates=inspect(domain)
+    if SCAN_PARTIAL:
+        RUN_RESULT='Неполная выборка: изменения не внесены.'; return
     if not candidates and not args.block_crawlers:
+        if not PROXY_IP: print('If a known reverse proxy hides client addresses, use --dry-run --domain DOMAIN --proxy-ip LOG_IP; do not ban the shared proxy.')
         RUN_RESULT='Новых правил нет: подходящие текущие кандидаты не обнаружены.'
         print('Нет подходящего текущего профиля защиты. Изменения не внесены.'); cpu()
         if AUTO_SCAN: print('При повторении нагрузки запустите --monitor --interval 30 (только наблюдение) или повторите анализ.')
