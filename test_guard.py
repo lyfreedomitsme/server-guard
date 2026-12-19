@@ -13,6 +13,34 @@ def line(ip, ua=UA,path='/viewforum.php?token=hidden',status='200',stamp=STAMP):
 class Tests(unittest.TestCase):
     def setUp(self):
         scope.update(BACKEND='nginx',POLICY='block',RATE=5,ALLOW=[],TTL=0,EXTRA_INCLUDE=None,EXTRA_LOG=None,VERIFY_DNS=False,CF_CHECK=False,EXTERNAL_EXPIRY=False,WORDPRESS=False,OBSERVE=False,HISTORY=None,AUTO_SCAN=False,VERBOSE=True,PROXY_IP=None,QUICK=False,SCAN_SECONDS=20,SCAN_PARTIAL=False,MENU_HINTS=[])
+    def test_safety_fifo_and_log_record_bounds(self):
+        with tempfile.TemporaryDirectory() as td:
+            p=pathlib.Path(td)/'fifo'
+            os.mkfifo(str(p))
+            with self.assertRaises(scope['GuardError']): scope['sample_file'](str(p))
+            p.unlink()
+            p.write_bytes(b'complete\n'+b'x'*20000+b'\npartial')
+            self.assertEqual(scope['sample_file'](str(p)),['complete'])
+    def test_safety_management_routes(self):
+        for path in ('/admin/index.php','/ispmgr','/login.php','/wp-json/foo','/api/x','/panel','/foo/%61dmin'):
+            self.assertTrue(scope['protected_path'](path))
+            self.assertFalse(scope['is_dynamic'](path,'GET'))
+        with self.assertRaises(scope['GuardError']): scope['protect_target']('panel.example.test','')
+        with self.assertRaises(scope['GuardError']): scope['protect_target']('example.test','proxy_pass https://127.0.0.1:8888;')
+    def test_safety_optional_ssh_audit(self):
+        commands=[]
+        def run(args,seconds):
+            commands.append(args)
+            return (0,'port 22\npasswordauthentication no\n','')
+        with patch.dict(scope,{'tty_choice':lambda p:'3','command':run,'state_setup':lambda:self.fail('write')}):
+            scope['diagnostics_menu']('')
+        self.assertEqual([x[0] for x in commands],['sshd','journalctl'])
+        self.assertEqual(commands[0],['sshd','-T'])
+    def test_safety_ispmanager_layout(self):
+        p='/etc/nginx/vhosts/user/example.test.conf'
+        dump='# configuration file '+p+':\nserver { listen 192.0.2.1:80; server_name example.test; root /var/www/user/data/www/example.test; }\n'
+        self.assertEqual(scope['fastpanel_targets'](dump,'example.test'),[(p,('192.0.2.1',80))])
+        with self.assertRaises(scope['GuardError']): scope['fastpanel_targets'](dump.replace('listen 192.0.2.1:80','listen 192.0.2.1:8888'),'example.test')
     def test_menu_default_exit_and_no_candidate(self):
         for choice in ('','0','1','3','nonsense'):
             with patch.dict(scope,{'tty_choice':lambda p:choice,'managed_profiles':lambda d:[],'state_setup':lambda:self.fail('unexpected write')}):
@@ -121,9 +149,9 @@ class Tests(unittest.TestCase):
                     with self.assertRaisesRegex(scope['GuardError'],'another mode'): scope['shared_rate_plan'](dump,'second.test')
                 with self.assertRaisesRegex(scope['GuardError'],'unmanaged'): scope['shared_rate_plan'](dump+'# configuration file /etc/nginx/foreign.conf:\nlimit_req zone=other;\n','second.test')
                 second=install('second.test')
-                scope['rollback']('example.test')
+                with patch.dict(scope,{'backend_test':lambda b:'nginx'}): scope['rollback']('example.test')
                 self.assertFalse(os.path.exists(first)); self.assertTrue(os.path.exists(second)); self.assertTrue(os.path.exists(settings[0]))
-                scope['rollback']('second.test')
+                with patch.dict(scope,{'backend_test':lambda b:'nginx'}): scope['rollback']('second.test')
                 self.assertFalse(os.path.exists(second)); self.assertFalse(os.path.exists(settings[0]))
     def test_proxy_rate_nginx_isolation_and_observe(self):
         if not pathlib.Path('/usr/sbin/nginx').exists(): self.skipTest('nginx missing')

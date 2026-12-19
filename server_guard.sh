@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
-# Server Guard 0.11.0 — Linux / Bash 4.2+ / Python 2.7 or 3
+# Server Guard 0.11.1 — Linux / Bash 4.2+ / Python 2.7 or 3
 set -o pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C PYTHONIOENCODING=utf-8
+cd / || exit 1
+unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
 if command -v python3 >/dev/null 2>&1; then PY=python3
 elif command -v python2.7 >/dev/null 2>&1; then PY=python2.7
 elif command -v python >/dev/null 2>&1 && python -c 'import sys; sys.exit(0 if sys.version_info[:2] >= (2,7) else 1)' ; then PY=python
 else echo 'Server Guard needs Python 2.7 or 3 (no automatic package installs).' >&2; exit 1; fi
-exec "$PY" - "$@" <<'PY'
+exec /usr/bin/env -i PATH="$PATH" LC_ALL=C PYTHONIOENCODING=utf-8 "$PY" -s -B - "$@" <<'PY'
 # -*- coding: utf-8 -*-
 from __future__ import print_function
 import argparse, calendar, collections, datetime, errno, fcntl, glob, hashlib
-import json, os, re, stat, subprocess, sys, tempfile, time, socket, fnmatch
-VERSION = '0.11.0'
+import json, os, re, stat, subprocess, sys, tempfile, time, socket, fnmatch, signal, contextlib, select
+VERSION = '0.11.1'
 BACKEND = 'nginx'
 POLICY = 'block'
 RATE = 5
@@ -30,8 +32,11 @@ FINAL_REPORT = False
 RUN_RESULT = 'Изменения не внесены.'
 OBSERVE = False
 HISTORY = None
-HISTORY_MAX_BYTES = 128*1024*1024
-HISTORY_MAX_LINES = 500000
+HISTORY_MAX_BYTES = 32*1024*1024
+HISTORY_MAX_LINES = 50000
+MAX_LOG_LINE = 16384
+MAX_COMMAND_OUTPUT = 16*1024*1024
+MAX_SHARED_PROFILES = 16
 SEARCH_LIMIT = 12
 PROXY_IP = None
 QUICK = False
@@ -68,6 +73,7 @@ def wp_route(raw):
     return 'EXCLUDED'
 
 def is_dynamic(raw,method):
+    if protected_path(raw): return False
     if WORDPRESS:
         return method in ('GET','HEAD') and bool(WP_DYNAMIC.match(raw)) and not re.search(r'(?:[?&])rest_route=',raw,re.I)
     return bool(DYNAMIC.search(raw.split('?',1)[0]))
@@ -83,13 +89,79 @@ def fail(msg): raise GuardError(msg)
 def decode(b): return b.decode('utf-8', 'replace')
 def valid_domain(s): return bool(DOMAIN.match(s or ''))
 def digest(b): return hashlib.sha256(b).hexdigest()
-def read_bytes(p):
-    with open(p, 'rb') as f: return f.read()
+MANAGEMENT_PATTERN=r'(?:^|/)(?:ispmgr|mgr5|fastpanel2?|admin|administrator|panel|manager|webmail|roundcube|phpmyadmin|pma|cpanel|whm|directadmin|hestia|wp-admin|wp-login|wp-cron|wp-json|xmlrpc|api|auth|oauth|login|logout|register|registration|reg|password|reset|send|chat|enter|checkout|payment|callback|webhook|[.]well-known)(?:/|[.]php(?:/|$)|[?]|$)'
+MANAGEMENT_RE=re.compile(MANAGEMENT_PATTERN,re.I)
+PANEL_HOST=re.compile(r'^(?:panel|admin|cp|cpanel|whm|ispmgr|ispmanager|mgr5|fastpanel2?|webmail|phpmyadmin|pma|hestia|directadmin)(?:[.-]|$)',re.I)
+PANEL_UPSTREAM=re.compile(r'(?im)proxy_pass\s+https?://[^;\s]+:(?:1500|1501|2222|2083|2087|8083|8443|8888)(?:[/;\s]|$)')
+def protected_path(raw):
+    path=raw.split('?',1)[0]
+    return bool(MANAGEMENT_RE.search(path) or '%' in path or '..' in path or '//' in path or '\\' in path)
+def protect_target(domain,body):
+    if PANEL_HOST.match(domain) or PANEL_UPSTREAM.search(body): fail('Management host or panel upstream; no automatic protection')
+def regular_open(path):
+    flag=getattr(os,'O_PATH',0)
+    if flag:
+        check=os.open(path,flag)
+        try:
+            st=os.fstat(check)
+            if not stat.S_ISREG(st.st_mode): fail('Not a regular file: '+repr(path))
+            fd=os.open('/proc/self/fd/'+str(check),os.O_RDONLY|os.O_NONBLOCK)
+        finally: os.close(check)
+    else:
+        st=os.stat(path)
+        if not stat.S_ISREG(st.st_mode): fail('Not a regular file: '+repr(path))
+        fd=os.open(path,os.O_RDONLY|os.O_NONBLOCK)
+    try:
+        actual=os.fstat(fd)
+        if not stat.S_ISREG(actual.st_mode) or (st.st_dev,st.st_ino)!=(actual.st_dev,actual.st_ino): fail('File changed while opening')
+        return os.fdopen(fd,'rb')
+    except BaseException:
+        os.close(fd); raise
+def interrupted(signum,frame):
+    raise KeyboardInterrupt
+@contextlib.contextmanager
+def cleanup_signals():
+    saved=[]
+    try:
+        for sig in (signal.SIGHUP,signal.SIGTERM,signal.SIGINT):
+            saved.append((sig,signal.signal(sig,signal.SIG_IGN)))
+        yield
+    finally:
+        for sig,handler in reversed(saved): signal.signal(sig,handler)
+
+def read_bytes(p,limit=MAX_COMMAND_OUTPUT):
+    with regular_open(p) as f:
+        data=f.read(limit+1)
+        if len(data)>limit: fail('File exceeds size budget: '+repr(p))
+        return data
 def command(args, seconds=15):
     try:
-        p = subprocess.Popen(['timeout', '-k', '2s', str(seconds)+'s']+args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        out, err = p.communicate()
-        return p.returncode, decode(out), decode(err)
+        p = subprocess.Popen(['timeout','-k','2s',str(seconds)+'s']+args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,close_fds=True)
+        try:
+            outfd=p.stdout.fileno(); errfd=p.stderr.fileno()
+            streams={outfd:[],errfd:[]}; active=set(streams); total=0; deadline=monotonic_now()+seconds+3
+            while active:
+                left=deadline-monotonic_now()
+                if left<=0: fail('Command output timeout: '+args[0])
+                readable,_,_=select.select(list(active),[],[],min(1,left))
+                for fd in readable:
+                    chunk=os.read(fd,65536)
+                    if not chunk: active.remove(fd); continue
+                    total+=len(chunk)
+                    if total>MAX_COMMAND_OUTPUT: fail('Command output exceeds budget: '+args[0])
+                    streams[fd].append(chunk)
+            while p.poll() is None:
+                if monotonic_now()>=deadline: fail('Command exit timeout: '+args[0])
+                time.sleep(.02)
+            return p.returncode,decode(b''.join(streams[outfd])),decode(b''.join(streams[errfd]))
+        finally:
+            with cleanup_signals():
+                if p.poll() is None:
+                    try:
+                        if os.getpgid(p.pid)==p.pid: os.killpg(p.pid,signal.SIGKILL)
+                        else: p.kill()
+                    except OSError: pass
+                p.stdout.close(); p.stderr.close()
     except OSError as e: fail('Command unavailable: %s (%s)' % (args[0], e))
 def required(args, seconds=15):
     rc, out, err = command(args, seconds)
@@ -106,22 +178,32 @@ def timestamp(s):
     except (ValueError, OverflowError): return None
 
 def sample_file(path):
-    with open(path,'rb') as f:
-        f.seek(0,2); size=f.tell(); start=max(0,size-MAX_BYTES); f.seek(start)
-        if start: f.readline(MAX_BYTES)
-        return decode(f.read(MAX_BYTES)).splitlines()[-MAX_LINES:]
+    with regular_open(path) as f:
+        size=os.fstat(f.fileno()).st_size; start=max(0,size-MAX_BYTES); f.seek(start)
+        data=f.read(min(MAX_BYTES,size-start))
+        if start:
+            cut=data.find(b'\n')
+            if cut<0: return []
+            data=data[cut+1:]
+        if not data.endswith(b'\n'):
+            cut=data.rfind(b'\n')
+            if cut<0: return []
+            data=data[:cut+1]
+        return [decode(line) for line in data.split(b'\n')[-MAX_LINES-1:-1] if 0<len(line)<=MAX_LOG_LINE]
 
 def history_lines(path):
     # Bounded scan of an explicitly supplied uncompressed regular log.
-    with open(path,'rb') as f:
+    with regular_open(path) as f:
         st=os.fstat(f.fileno())
-        if not stat.S_ISREG(st.st_mode) or st.st_size>HISTORY_MAX_BYTES: fail('Historical log exceeds 128 MiB or is not regular; use a smaller local copy')
+        if not stat.S_ISREG(st.st_mode) or st.st_size>HISTORY_MAX_BYTES: fail('Historical log exceeds 32 MiB or is not regular; use a smaller local copy')
         if path.endswith('.gz') or f.read(2)==b'\x1f\x8b': fail('Decompress rotated log into a private local file first')
         f.seek(0)
         consumed=0
-        for n,line in enumerate(f,1):
+        for n in range(1,HISTORY_MAX_LINES+2):
+            line=f.readline(MAX_LOG_LINE+1)
+            if not line: break
             consumed+=len(line)
-            if n>HISTORY_MAX_LINES or consumed>HISTORY_MAX_BYTES: fail('Historical log exceeds scan budget; use a smaller local copy')
+            if len(line)>MAX_LOG_LINE or n>HISTORY_MAX_LINES or consumed>HISTORY_MAX_BYTES: fail('Historical log exceeds scan budget; use a smaller local copy')
             yield decode(line)
 
 def utc_arg(value):
@@ -160,6 +242,7 @@ def proxy_candidates(lines, now):
     route_counts=collections.Counter(); cache={}
     start,end=now-WINDOW,now+5
     for line in lines:
+        if len(line)>MAX_LOG_LINE: continue
         m=LOG.match(line)
         if not m: continue
         ip,stamp,method,raw,code,ua=m.groups()
@@ -168,7 +251,7 @@ def proxy_candidates(lines, now):
         ts=cache[stamp]
         if ts is None or not start<=ts<=end: continue
         path=raw.split('?',1)[0]
-        if not ROUTE.match(path) or '//' in path: continue
+        if not ROUTE.match(path) or protected_path(raw): continue
         if re.search(r'(?:^|/)(?:wp-admin|wp-json|admin|api|auth|login|logout|register|registration|reg|password|reset|send|chat|enter|checkout|payment|callback|webhook|xmlrpc|wp-login|wp-cron)(?:/|[.]php$)',path,re.I): continue
         route_counts[path]+=1
         if CRAWLER.search(ua) or not eligible_ua(ua): continue
@@ -195,9 +278,11 @@ def analyze(lines, now):
     total=0; dynamic=0; rejected=0; groups={}; named={}; codes=collections.Counter(); routes=collections.Counter(); cache={}; search_ips=collections.Counter(); hot_ips=collections.Counter(); methods=collections.Counter(); minute_codes=collections.Counter(); wp_routes=collections.Counter(); all_ips=collections.Counter(); all_routes=collections.Counter(); ip_minutes=collections.Counter(); route_minutes=collections.Counter(); method_minutes=collections.Counter(); ip_peaks={}; route_peaks={}; method_peaks={}; wp_hint=False; agent_counts=collections.Counter(); blank_agents=0
     start,end=HISTORY if HISTORY else (now-WINDOW,now+5)
     for line in lines:
+        if len(line)>MAX_LOG_LINE: continue
         m=LOG.match(line)
         if not m: continue
         ip, stamp, method, raw, code, ua=m.groups()
+        if not ip_bytes(ip): continue
         if stamp not in cache: cache[stamp]=timestamp(stamp)
         ts=cache[stamp]
         if ts is None or ts<start or ts>end: continue
@@ -260,7 +345,7 @@ def analyze(lines, now):
             if count>=120 and count*2>=total and not eligible_ua(agent) and not SEARCH_CLAIM.search(agent):
                 signals.append('CONCENTRATED_OTHER_UA: %d requests; inspect client/API before limiting'%count)
         if total>=300 and len(agent_counts)*2>=total: signals.append('HIGH_UA_VARIETY: %d distinct UA for %d requests (review possible rotation)'%(len(agent_counts),total))
-    return {'signals':signals,'wp_hint':wp_hint,'wp_routes':dict(wp_routes),'profiles':profiles[:12],'minutes':minutes,'total':total,'dynamic':dynamic,'rejected':rejected,'codes':dict(codes),'selected':selected[:12],'crawlers':crawlers,'search_ips':search_ips.most_common(SEARCH_LIMIT),'hot_ips':hot_ips.most_common(8),'methods':dict(methods)}
+    return {'signals':signals,'wp_hint':wp_hint,'wp_routes':dict(wp_routes),'profiles':profiles[:12],'minutes':minutes,'total':total,'dynamic':dynamic,'rejected':rejected,'codes':dict(codes),'selected':selected[:12],'crawlers':crawlers,'search_ips':search_ips.most_common(SEARCH_LIMIT),'hot_ips':hot_ips.most_common(8),'methods':dict(methods),'top_routes':all_routes.most_common(5),'peak_rpm':max([n for _,n,_ in minutes] or [0])}
 
 def discover_logs(domain, now):
     patterns=['/var/log/httpd/domains/*.log','/var/log/apache2/domains/*.log','/var/log/nginx/domains/*.log','/var/www/httpd-logs/*.access.log','/www/wwwlogs/*.log','/var/www/*/data/logs/*.access.log','/var/www/*/data/logs/*.log','/var/log/nginx/*.access.log','/var/log/nginx/*.log','/var/log/apache2/*.access.log','/var/log/httpd/*.access.log','/www/server/panel/vhost/logs/*.log','/var/log/fastpanel2/*.log','/var/log/fastpanel2-sites/*/*.access.log']
@@ -360,7 +445,9 @@ def inspect(domain):
                 print('PROXY_CANDIDATES',d,len(result['selected']),'(operator supplied log IP; exact PHP endpoint, UA and method; no IP ban)')
             if deadline is not None and monotonic_now()>=deadline:
                 SCAN_PARTIAL=True; break
-        except (OSError, IOError): print('Unreadable log:',p); continue
+        except (GuardError,OSError,IOError):
+            if HISTORY: raise
+            print('Unreadable/unsafe log:',repr(p)); continue
         result['domain']=d; result['log']=p
         score=sum(g['requests'] for g in result['selected'])+sum(g['requests'] for g in result['crawlers'])
         checked+=1
@@ -406,6 +493,7 @@ def inspect(domain):
                 print('  PROFILE requests=%d unique_ips=%d peak/min=%d route=%s UA=%s' % (g['requests'],g['ips'],g['peak'],g['route'],g['ua']))
             for g in result['crawlers']:
                 print('  CRAWLER name=%s requests=%d peak/min=%d'%(g['name'],g['requests'],g['peak']))
+            if result.get('top_routes'): print('  TOP_URL:',json.dumps(result['top_routes']))
             if result['hot_ips']: print('  TOP_DYNAMIC_LOG_IPS (not a blocklist):',', '.join('%s=%d'%x for x in result['hot_ips']))
             print('  HTTP_STATUS',json.dumps(result['codes'],sort_keys=True),'METHODS',json.dumps(result['methods'],sort_keys=True))
             for g in result['profiles']:
@@ -484,7 +572,7 @@ def nginx_server_blocks(body):
 def target_includes(dump,domain):
     de=re.escape(domain); user=r'[A-Za-z0-9_-]+'
     allowed=re.compile(r'^/home/'+user+r'/conf/web/(?:(?:s?nginx\.'+de+r'\.conf\*?)|(?:'+de+r'/nginx(?:\.ssl)?\.conf_?\*))$')
-    results=[]; patterns=[]; possible=[]
+    results=[]; patterns=[]; possible=[]; documents=dict(sections(dump))
     for file,body in sections(dump):
         # If a file contains only included fragment directives, parse those as
         # well to find overlap. Unknown syntax causes conservative refusal.
@@ -494,6 +582,7 @@ def target_includes(dump,domain):
         names=[x[1:] for x in direct if x[0]=='server_name']
         if not any(domain in n for n in names): continue
         if len(names)!=1 or not set(names[0]).issubset({domain,'www.'+domain}): fail('Shared or ambiguous vhost: '+file)
+        protect_target(domain,documents[file])
         declared=[x[1] for x in direct if x[0]=='include' and len(x)==2]
         matches=[p for p in declared if (p.endswith('*') and allowed.match(p)) or (EXTRA_INCLUDE and p==EXTRA_INCLUDE) or (not EXTRA_INCLUDE and p.endswith('/*.conf') and domain in p.split('/'))]
         if len(matches)!=1: fail('No unique supported vhost include: '+file)
@@ -518,6 +607,12 @@ def safe_regex(ua):
     if not eligible_ua(ua): fail('Unsafe UA profile')
     return ''.join('['+c+']' if c in '.()+ ' and c!=' ' else c for c in ua)
 
+def panel_scope_path(domain,path):
+    name=re.escape(domain)
+    if re.match(r'^/etc/nginx/fastpanel2-sites/[A-Za-z0-9_-]+/'+name+r'[.]conf$',path): return 'FastPanel'
+    if re.match(r'^/etc/nginx/vhosts/[A-Za-z0-9_-]+/'+name+r'[.]conf$',path): return 'ISPmanager'
+    return None
+
 def fastpanel_targets(dump,domain):
     # Recognized FastPanel layout: create a host-scoped HTTP policy, never
     # overwrite panel-owned vhosts/includes. Existing rate policies cause refusal.
@@ -528,12 +623,14 @@ def fastpanel_targets(dump,domain):
         for direct in blocks:
             names=[x[1:] for x in direct if x[0]=='server_name']
             if not any(domain in n for n in names): continue
-            if not allowed.match(file) or len(names)!=1 or not names[0] or names[0][0]!=domain or not set(names[0]).issubset({domain,'www.'+domain}):
-                fail('Ambiguous or unsupported FastPanel vhost: '+file)
+            panel=panel_scope_path(domain,file)
+            if not panel or len(names)!=1 or not names[0] or names[0][0]!=domain or not set(names[0]).issubset({domain,'www.'+domain}): fail('Ambiguous or unsupported panel vhost: '+file)
+            protect_target(domain,body)
             redirects=[x for x in direct if x[0]=='return' and len(x)>=2 and x[1] in ('301','302','307','308')]
             if not redirects:
-                if [x for x in direct if x==['include',file[:-5]+'.includes']]!=[['include',file[:-5]+'.includes']]:
+                if panel=='FastPanel' and [x for x in direct if x==['include',file[:-5]+'.includes']]!=[['include',file[:-5]+'.includes']]:
                     fail('Expected dedicated FastPanel include missing: '+file)
+                if panel=='ISPmanager' and not any(x[0]=='root' or x[:2]==['set','$root_path'] for x in direct): fail('Unrecognized ISPmanager application layout')
                 have_application=True
             listeners=[]
             for x in direct:
@@ -570,7 +667,7 @@ def proxy_config_files(domain,profiles,targets,http_scope=False,shared=False):
     seen=set()
     for g in profiles:
         ua,route=g['ua'],g['route']
-        if g.get('proxy')!=PROXY_IP or not ROUTE.match(route) or not eligible_ua(ua): fail('Unsafe proxy profile')
+        if g.get('proxy')!=PROXY_IP or not ROUTE.match(route) or protected_path(route) or not eligible_ua(ua): fail('Unsafe proxy profile')
         if (ua,route) in seen: continue
         seen.add((ua,route))
         rows.append('    "~^(?:www[.])?'+host+':(?:www[.])?'+host+':'+peer+':(?:GET|HEAD):'+route.replace('.','[.]')+':'+safe_regex(ua)+'$" flood;')
@@ -602,7 +699,7 @@ RATE_DIRECTIVE=re.compile(r'(?m)(?:^|[;{}])\s*limit_req(?:_zone|_status|_dry_run
 
 def is_fastpanel_plan(domain,targets):
     pattern=re.compile(r'^/etc/nginx/fastpanel2-sites/[A-Za-z0-9_-]+/'+re.escape(domain)+r'[.]conf$')
-    return bool(targets) and all(pattern.match(p) for p,_ in targets)
+    return bool(targets) and all(panel_scope_path(domain,p) for p,_ in targets)
 
 def shared_settings(mode):
     # Stable format for co-owned settings, independent of script version.
@@ -642,6 +739,7 @@ def shared_rate_plan(dump,domain):
     mode='observe' if OBSERVE else 'rate'
     path,body=shared_settings(mode)
     inventory=shared_inventory()
+    if len(inventory)>=MAX_SHARED_PROFILES: fail('Shared profile limit reached; remove unused policies first')
     owned={}
     for name,data in inventory:
         if name==domain: fail('Existing HTTP policy for this domain; rollback first')
@@ -672,7 +770,7 @@ def config_files(domain, profiles, targets, crawlers=()):
     # Regex entries bypass map hash size issues on old Nginx.
     rows=['# Managed by Server Guard '+VERSION,'map $http_user_agent $'+tag+'_ua {','    default 0;']
     for g in profiles: rows.append('    "~^'+safe_regex(g['ua'])+'$" 1;')
-    rows+=['}']
+    rows+=['}','map $uri $'+tag+'_management {','    default 0;','    "~*'+MANAGEMENT_PATTERN+'" 1;','}']
     if WORDPRESS:
         rows+=['map "$request_method:$request_uri" $'+tag+'_php {','    default 0;','    "~*[?&]rest_route=" 0;','    "~*^(GET|HEAD):'+WP_PATTERN[1:]+'" 1;','}']
     else:
@@ -684,12 +782,12 @@ def config_files(domain, profiles, targets, crawlers=()):
     rows+=['geo $remote_addr $'+tag+'_allow {','    default 0;']
     for ip in ALLOW: rows.append('    '+ip+' 1;')
     rows+=['}']
-    rows+=['map "$'+tag+'_allow:$'+tag+'_block" $'+tag+'_deny {','    default 0;','    "0:1" 1;','}']
+    rows+=['map "$'+tag+'_allow:$'+tag+'_block:$'+tag+'_management" $'+tag+'_deny {','    default 0;','    "0:1:0" 1;','}']
     if crawlers:
         if WORDPRESS:
-            rows+=['map "$'+tag+'_allow:$'+tag+'_crawler:$'+tag+'_php" $'+tag+'_named {','    default 0;','    "0:1:1" 1;','}']
+            rows+=['map "$'+tag+'_allow:$'+tag+'_crawler:$'+tag+'_php:$'+tag+'_management" $'+tag+'_named {','    default 0;','    "0:1:1:0" 1;','}']
         else:
-            rows+=['map "$'+tag+'_allow:$'+tag+'_crawler" $'+tag+'_named {','    default 0;','    "0:1" 1;','}']
+            rows+=['map "$'+tag+'_allow:$'+tag+'_crawler:$'+tag+'_management" $'+tag+'_named {','    default 0;','    "0:1:0" 1;','}']
     if POLICY=='rate':
         if crawlers:
             rows+=['map "$'+tag+'_deny:$'+tag+'_named" $'+tag+'_key {','    default "";','    "1:0" flood;','    "0:1" flood;','    "1:1" flood;','}']
@@ -727,12 +825,20 @@ def state_setup():
     except OSError as e:
         if e.errno!=errno.EEXIST: raise
     trusted_dir(STATE)
-    fd=os.open(os.path.join(STATE,'.lock'),os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
-    fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    return fd
+    fd=os.open(os.path.join(STATE,'.lock'),os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)
+    try:
+        st=os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_mode & 0o077: fail('Unsafe Server Guard lock')
+        try: fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except (IOError,OSError): fail('Another Server Guard change is in progress')
+        return fd
+    except BaseException:
+        os.close(fd); raise
 
 def manifest(domain): return os.path.join(STATE,domain+'.json')
 def rollback_files(files):
+    for p,data in files:
+        if os.path.lexists(p): verified_managed_file(p,data)
     for p,data in reversed(files):
         if os.path.lexists(p):
             trusted_dir(os.path.dirname(p)); st=os.lstat(p)
@@ -789,6 +895,7 @@ def apache_plan(domain,profiles,crawlers):
             aliases=[]
             for value in re.findall(r'(?im)^\s*ServerAlias\s+([^#\n]+)',block): aliases.extend(value.split())
             if names!=[domain] or not set(aliases).issubset({domain,'www.'+domain}): fail('Shared Apache vhost')
+            protect_target(domain,block)
             # Reject nested sections around the include; no .htaccess writes.
             depth=0; candidates=[]
             for line in block.splitlines():
@@ -816,10 +923,10 @@ def apache_plan(domain,profiles,crawlers):
     if len(set(p for p,_,_ in targets))!=len(targets): fail('Duplicate Apache snippet')
     rows=['# Managed by Server Guard '+VERSION,'RewriteEngine On']
     for g in profiles:
-        rows+=['RewriteCond %{HTTP_USER_AGENT} "^'+safe_regex(g['ua'])+'$"','RewriteCond %{REQUEST_URI} "[.]php(/|$)" [NC]','RewriteRule ^ - [F,L]']
+        rows+=['RewriteCond %{REQUEST_URI} !"'+MANAGEMENT_PATTERN+'" [NC]','RewriteCond %{HTTP_USER_AGENT} "^'+safe_regex(g['ua'])+'$"','RewriteCond %{REQUEST_URI} "[.]php(/|$)" [NC]','RewriteRule ^ - [F,L]']
     if crawlers:
         if not set(crawlers).issubset(set(KNOWN_CRAWLERS)): fail('Unknown crawler')
-        rows+=['RewriteCond %{HTTP_USER_AGENT} !(Googlebot|Yandex|Bingbot|DuckDuckBot) [NC]','RewriteCond %{HTTP_USER_AGENT} "(?<![A-Za-z0-9_-])('+'|'.join(crawlers)+')(?![A-Za-z0-9_-])" [NC]','RewriteRule ^ - [F,L]']
+        rows+=['RewriteCond %{REQUEST_URI} !"'+MANAGEMENT_PATTERN+'" [NC]','RewriteCond %{HTTP_USER_AGENT} !(Googlebot|Yandex|Bingbot|DuckDuckBot) [NC]','RewriteCond %{HTTP_USER_AGENT} "(?<![A-Za-z0-9_-])('+'|'.join(crawlers)+')(?![A-Za-z0-9_-])" [NC]','RewriteRule ^ - [F,L]']
     files=[(p,('\n'.join(rows)+'\n').encode('ascii')) for p,_,_ in targets]
     snapshot=digest(json.dumps(docs).encode('utf-8'))
     return snapshot,[(p,l) for p,l,_ in targets],files
@@ -861,15 +968,20 @@ def rollback(domain):
             if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or read_bytes(p)!=body: fail('Changed file: '+p)
     existing=[(p,body) for p,body in files if os.path.exists(p)]
     RUN_RESULT='Откат начат; при ошибке проверьте журнал и конфигурацию.'
-    try:
-        rollback_files(files); backend_reload(backend)
-    except (Exception, KeyboardInterrupt):
-        for p,body in existing:
-            if not os.path.lexists(p): atomic_new(p,body)
+    with cleanup_signals():
+        try:
+            rollback_files(files); backend_test(backend)
+        except Exception:
+            for p,body in existing:
+                if not os.path.lexists(p): atomic_new(p,body)
+            RUN_RESULT='Откат требует ручной проверки, журнал сохранён.'
+            raise
         try: backend_reload(backend)
-        except (GuardError,OSError): print('WARNING: reload after restore failed; inspect manually.',file=sys.stderr)
-        print('Rollback failed; original managed files restored where possible.',file=sys.stderr); raise
-    os.unlink(path); RUN_RESULT='Защита снята, проверка и reload выполнены: '+domain; print('ROLLED BACK',domain)
+        except Exception:
+            RUN_RESULT='Правила сняты с диска; reload не подтверждён. Журнал сохранён; повторите --rollback.'
+            raise
+        os.unlink(path)
+    RUN_RESULT='Защита снята, проверка и reload выполнены: '+domain; print('ROLLED BACK',domain)
 
 def managed_profiles(domain=''):
     if not os.path.lexists(STATE): return []
@@ -989,6 +1101,44 @@ def menu_remove(profiles):
         rollback(name)
     finally: os.close(lock)
 
+def diagnostics_menu(domain):
+    print('\n=== ДОПОЛНИТЕЛЬНАЯ ДИАГНОСТИКА (без изменений) ===')
+    print('1) Расширенный HTTP-отчёт (топ URL, IP, боты)')
+    print('2) Состояние системы и служб')
+    print('3) SSH: конфигурация и недавние ошибки авторизации')
+    print('0) Выход')
+    action=tty_choice('Выберите [0/1/2/3]: ')
+    if action=='1':
+        global VERBOSE
+        old=VERBOSE; VERBOSE=True
+        try: inspect(domain)
+        finally: VERBOSE=old
+    elif action=='2':
+        for args in (['uptime'],['free','-m'],['df','-h','/'],['df','-i','/'],['ss','-s']):
+            try:
+                rc,out,_=command(args,4)
+                if rc==0: print(out.rstrip())
+            except GuardError: pass
+        for service in ('nginx','apache2','httpd','mariadb','mysql','sshd','ssh'):
+            try:
+                rc,out,_=command(['systemctl','is-active',service],3)
+                print(service,out.strip() or 'unknown')
+            except GuardError: pass
+    elif action=='3':
+        try:
+            rc,out,_=command(['sshd','-T'],5)
+            if rc==0:
+                for line in out.splitlines():
+                    if line.split(' ',1)[0] in ('port','permitrootlogin','passwordauthentication','pubkeyauthentication','maxauthtries','maxstartups','authenticationmethods'):
+                        print(line)
+            else: print('sshd -T unavailable; inspect manually.')
+            rc,out,_=command(['journalctl','-u','sshd','-u','ssh','--since','1 hour ago','-n','1000','--no-pager','-o','cat'],5)
+            if rc==0:
+                errors=sum(1 for line in out.splitlines() if re.search(r'Failed password|Invalid user|authentication failure',line,re.I))
+                print('SSH auth failures in bounded journal sample:',errors)
+        except GuardError as e: print('SSH audit unavailable:',e)
+        print('Только диагностика. SSH, ключи, firewall и службы не изменены.')
+
 def interactive_menu(domain,candidates,proxy_allowed):
     global OBSERVE,PROXY_IP,QUICK,RUN_RESULT
     profiles=managed_profiles(domain)
@@ -1002,8 +1152,11 @@ def interactive_menu(domain,candidates,proxy_allowed):
     print('2) Снять защиту (%d профилей)'%len(profiles))
     print('3) Наблюдение без блокировок')
     if proxy_allowed: print('4) Анализ сайта за обратным прокси')
+    print('5) Дополнительная диагностика (HTTP / система / SSH)')
     print('0) Выход без изменений [по умолчанию]')
-    action=tty_choice('Выберите действие [0/1/2/3/4]: ')
+    action=tty_choice('Выберите действие [0/1/2/3/4/5]: ')
+    if action=='5':
+        diagnostics_menu(domain); return None
     if action=='2':
         menu_remove(profiles); return None
     if action=='4' and proxy_allowed:
@@ -1047,6 +1200,7 @@ def interactive_menu(domain,candidates,proxy_allowed):
     return available[index][1]
 
 def preflight(domain,profiles,crawlers):
+    protect_target(domain,'')
     if PROXY_IP and BACKEND!='nginx': fail('Proxy profile requires Nginx')
     if WORDPRESS and (BACKEND!='nginx' or POLICY!='rate'): fail('Public route automatic protection requires Nginx rate policy; use --php-only for legacy Apache support')
     if OBSERVE and (BACKEND!='nginx' or POLICY!='rate'): fail('Observe mode requires Nginx rate policy')
@@ -1063,7 +1217,7 @@ def preflight(domain,profiles,crawlers):
         return plan
     required(['systemctl','is-active','nginx'])
     dump=nginx_dump()
-    fastpanel=bool(re.search(r'(?m)^# configuration file /etc/nginx/fastpanel2-sites/[^/]+/'+re.escape(domain)+r'[.]conf:',dump))
+    fastpanel=any(panel_scope_path(domain,p) for p,_ in sections(dump))
     if POLICY=='rate' and not fastpanel and RATE_DIRECTIVE.search(dump):
         fail('Existing limit_req policy detected; refusing to override inheritance. Use explicit --policy block or integrate manually.')
     if ALLOW and re.search(r'(?im)(?:^|[;{}])\s*(?:real_ip_header|set_real_ip_from|real_ip_recursive)\s+',dump):
@@ -1143,7 +1297,7 @@ def apply(domain,profiles,crawlers,expected=None):
     if expected is not None and plan!=expected: fail('Configuration changed after preview; run Server Guard again')
     _,targets,files=plan
     fastpanel=is_fastpanel_plan(domain,targets)
-    strict_health=bool(PROXY_IP or fastpanel)
+    strict_health=True
     before={}
     for _,listener in targets:
         before[listener]=http_probe(domain,listener,'Mozilla/5.0','/')
@@ -1183,10 +1337,13 @@ def apply(domain,profiles,crawlers,expected=None):
             if before[listener][0] in '23' and after[0] not in '23': fail('Normal probe regressed; reverting')
             if after[0] not in '23': print('WARNING: normal visitor health not confirmed; inspect overload and application.')
     except (Exception, KeyboardInterrupt):
-        rollback_files(created)
-        if reload_attempted:
-            backend_reload(BACKEND)
-        os.unlink(path); RUN_RESULT='Применение не удалось; изменения откачены.'; print('Changes rolled back.',file=sys.stderr); raise
+        with cleanup_signals():
+            RUN_RESULT='Применение прервано; журнал сохранён до подтверждения отката.'
+            rollback_files(created)
+            if reload_attempted: backend_reload(BACKEND)
+            os.unlink(path); RUN_RESULT='Применение не удалось; изменения откачены.'
+            print('Changes rolled back.',file=sys.stderr)
+        raise
     RUN_RESULT=('Наблюдение установлено (без отклонения запросов): ' if OBSERVE else 'Защита ПРИМЕНЕНА, проверка и reload выполнены: ')+domain
     print('APPLIED',domain,'profiles='+str(len(profiles)),'crawler_filter='+','.join(crawlers)); after_cpu=cpu()
     if before_cpu is not None and after_cpu is not None:
@@ -1302,7 +1459,7 @@ def detect_backend():
     return 'nginx'
 
 def print_platform():
-    panels=[('VestaCP','/usr/local/vesta'),('HestiaCP','/usr/local/hestia'),('ISPmanager','/usr/local/mgr5'),('FastPanel','/usr/local/fastpanel2'),('aaPanel','/www/server/panel')]
+    panels=[('VestaCP','/usr/local/vesta'),('HestiaCP','/usr/local/hestia'),('ISPmanager','/usr/local/mgr5'),('FastPanel','/usr/local/fastpanel2'),('FastPanel','/opt/fastpanel2'),('FastPanel','/usr/local/fastpanel'),('aaPanel','/www/server/panel')]
     print('PANEL_HINT',','.join(n for n,p in panels if os.path.isdir(p)) or 'none detected')
     try:
         rc,dump,_=command(['nginx','-T'])
@@ -1488,6 +1645,7 @@ def main():
     try: apply(result['domain'],result['selected'],crawlers,expected=plan)
     finally: os.close(lock)
 if __name__=='__main__':
+    for sig in (signal.SIGHUP,signal.SIGTERM): signal.signal(sig,interrupted)
     try: main()
     except KeyboardInterrupt:
         print('\nОперация прервана.',file=sys.stderr); sys.exit(130)
