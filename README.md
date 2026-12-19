@@ -1,3 +1,21 @@
+# Server Guard 0.16.0 — hardened transactions and extended benchmark
+
+Includes the 0.15 safety milestone and 0.16 test milestone in one release: signals during atomic apply writes are deferred, then trigger cleanup rather than silently ignored; partial write and failed rollback reload tests; strict conventional nginx ExecReload validation (custom service actions refused); ambiguous relative wildcard includes refused. The localhost benchmark now also checks 20 benign same-endpoint requests from another source alongside the flood, for a narrow peer policy. A shared route policy cannot distinguish legitimate requests with the same signature, route or source; choose observation and review. See RELEASE_GATES.md for stable v1.0 requirements. No real panel installations or competitor benchmark are claimed. No external traffic or service changes on production systems.
+
+# Server Guard 0.14.0 — verified runtime and additional panel adapters
+
+High-volume single logged source can produce a narrower exact-source + PHP-route rate policy (not a firewall ban); the address may be NAT/proxy and must match nginx remote_addr. Unknown or distributed sources use an exact shared route bucket. Sensitive query names and encoded query strings are excluded from new behavioral rules. The Nginx preflight verifies systemd master PID, executable identity and no unsupported custom -c/-p/-g parameters, and finds a unique root-owned direct HTTP wildcard in the main configuration. Known roots: /etc/nginx/conf.d and /www/server/panel/vhost/nginx. Known dedicated Hestia/Vesta/aaPanel site layouts can now use host-scoped policies, without writing into panel-owned site files; mixed aliases, unknown layout, nonweb listeners, preexisting conflicting limits, custom service or root layout are refused. aaPanel support is conditional on a matching systemd nginx service and the recognized configuration; actual panel installations have not been tested. Official aaPanel configuration location: https://www.aapanel.com/docs/faq/Service_Manage_Commands.html . Native Nginx limits: https://nginx.org/en/docs/http/ngx_http_limit_req_module.html . All production changes remain explicit and reversible. This is not a WAF or volumetric DDoS mitigation.
+
+# Server Guard 0.13.0 — route measurement and isolated load verification
+
+Advanced menu 7 reads a managed route profile's saved pre-change sample and compares with a separate five-minute sample after application. It reports codes and boundary coverage; never assumes HTTP 429 proves a bot was blocked or that lower requests prove lower CPU. It does not adjust rate limits automatically. The new `benchmark_nginx.py` starts a private Nginx and synthetic backend on loopback high ports, issues a bounded workload, verifies normal/admin paths and reports accepted/rejected traffic, p95 client latency and Nginx child CPU. It never uses the production configuration. The workload is not a real-world DDoS benchmark; no universal suppression or latency claim.
+
+# Server Guard 0.12.0 — behavioral detection and measured rollout
+
+No installed agent, package changes, SSH or firewall changes. The main 1/2/3/0 menu is unchanged. The additional detector considers complete five-minute UTC buckets and exact public PHP GET/HEAD routes, volume, concentration, client diversity, 5xx/499, and earlier sampled traffic. Source IP and UA are evidence only, not attribution. When a narrow legacy signature is available it takes precedence. Otherwise a single route-wide cap can be proposed, with separate observation/enforcement selection and explicit confirmation. No auto-approval for broad route policies; an explicit rate is required for enforcement. A route-wide cap also affects legitimate users of that route. Earlier sampled p90 is a heuristic, not verified normal capacity. No background adaptation or permanent agent.
+
+`python3 benchmark_guard.py` runs deterministic synthetic log fixtures offline. It measures analysis time and process high-water RSS, not server-wide CPU savings or competitor performance. The regression suite also checks real isolated Nginx behavior. Real hosting-panel integration, legitimate traffic replay, mixed attack cases, and comparative load tests remain release gates for v1.0. No production service is touched in CI.
+
 # Server Guard 0.11.1 — главное меню
 
 Одна команда, без установки агента и пакетов:

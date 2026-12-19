@@ -13,6 +13,143 @@ def line(ip, ua=UA,path='/viewforum.php?token=hidden',status='200',stamp=STAMP):
 class Tests(unittest.TestCase):
     def setUp(self):
         scope.update(BACKEND='nginx',POLICY='block',RATE=5,ALLOW=[],TTL=0,EXTRA_INCLUDE=None,EXTRA_LOG=None,VERIFY_DNS=False,CF_CHECK=False,EXTERNAL_EXPIRY=False,WORDPRESS=False,OBSERVE=False,HISTORY=None,AUTO_SCAN=False,VERBOSE=True,PROXY_IP=None,QUICK=False,SCAN_SECONDS=20,SCAN_PARTIAL=False,MENU_HINTS=[])
+    def test_deferred_signal_enters_rollback(self):
+        import signal
+        previous=signal.getsignal(signal.SIGTERM)
+        seen=[]
+        with self.assertRaises(KeyboardInterrupt):
+            with scope['defer_interrupt']():
+                os.kill(os.getpid(),signal.SIGTERM)
+                seen.append('critical section completed')
+        self.assertEqual(seen,['critical section completed'])
+        self.assertEqual(signal.getsignal(signal.SIGTERM),previous)
+    def test_reload_command_allow_only_conventional_actions(self):
+        def info(path,tail):
+            return 'ExecReload={ path='+path+' ; argv[]='+path+' '+tail+' ; ignore_errors=no ; start_time=[n/a] ; }'
+        binary='/usr/sbin/nginx'
+        scope['validate_reload_command'](info(binary,'-s reload'),binary)
+        scope['validate_reload_command'](info(binary,'-g daemon on; master_process on; -s reload'),binary)
+        scope['validate_reload_command'](info('/bin/kill','-s HUP $MAINPID'),binary)
+        for path,tail in [('/bin/sh','-c reboot'),(binary,'-s stop'),(binary,'-c /tmp/other.conf -s reload'),('/bin/kill','-9 $MAINPID')]:
+            with self.assertRaises(scope['GuardError']): scope['validate_reload_command'](info(path,tail),binary)
+    def test_failed_rollback_reload_keeps_removed_files_and_journal(self):
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            p=pathlib.Path(td); conf=p/'managed.conf'; journal=p/'example.test.json'
+            conf.write_bytes(b'owned')
+            journal.write_text(json.dumps({'domain':'example.test','backend':'nginx','phase':'active','files':[[str(conf),'owned']]})); journal.chmod(0o600)
+            def reload_fail(backend): scope['fail']('injected reload failure')
+            with patch.dict(scope,{'STATE':td,'trusted_dir':lambda p:None,'backend_test':lambda b:'nginx','backend_reload':reload_fail}):
+                with self.assertRaises(scope['GuardError']): scope['rollback']('example.test')
+                self.assertFalse(conf.exists()); self.assertTrue(journal.exists())
+                with patch.dict(scope,{'backend_reload':lambda b:None}): scope['rollback']('example.test')
+                self.assertFalse(conf.exists()); self.assertFalse(journal.exists())
+    def test_partial_apply_write_failure_rolls_back(self):
+        with tempfile.TemporaryDirectory() as td:
+            p=pathlib.Path(td); one=str(p/'first.conf'); two=str(p/'second.conf'); journal=p/'example.test.json'
+            files=[(one,b'first'),(two,b'second')]
+            real_atomic=scope['atomic_new']
+            def inject(path,data,mode=0o644):
+                if path==two: raise OSError('injected write failure')
+                real_atomic(path,data,mode)
+            plan=('hash',[(one,('127.0.0.1',80))],files)
+            with patch.dict(scope,{'STATE':td,'trusted_dir':lambda p:None,'preflight':lambda *a:plan,'atomic_new':inject,'http_probe':lambda *a:'200 0.1','cpu':lambda:None,'backend_reload':lambda *a:self.fail('reload before all writes')}):
+                with self.assertRaises(OSError): scope['apply']('example.test',[{'ua':UA,'route':'/viewforum.php'}],[])
+            self.assertFalse(os.path.exists(one)); self.assertFalse(os.path.exists(two)); self.assertFalse(journal.exists())
+    def test_behavior_high_volume_single_source_without_5xx(self):
+        rows=[]
+        for m in range(-5,0):
+            stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime((NOW//60+m)*60+10))
+            rows.extend(line('192.0.2.10','agent/%d'%i,path='/index.php?i=1',stamp=stamp) for i in range(250))
+            rows.extend(line('192.0.2.11',path='/index.php?rest_route=/api',stamp=stamp) for _ in range(20))
+        got=scope['behavioral_candidates'](rows,NOW)
+        self.assertEqual(len(got),1); self.assertEqual(got[0]['peer'],'192.0.2.10')
+        self.assertEqual(got[0]['requests'],1250)
+        self.assertFalse(scope['behavior_query_safe']('/index.php?rest_route=/api'))
+        self.assertFalse(scope['behavior_query_safe']('/index.php?%72est_route=/api'))
+    def test_global_http_slot_isolation(self):
+        root='# configuration file /etc/nginx/nginx.conf:\nevents {} http { include /etc/nginx/conf.d/*.conf; }\n'
+        with patch.dict(scope,{'trusted_dir':lambda p:None}):
+            self.assertEqual(scope['global_http_slot'](root,'example.test'),'/etc/nginx/conf.d')
+            self.assertEqual(scope['global_http_slot'](root.replace('/etc/nginx/conf.d','/www/server/panel/vhost/nginx'),'example.test'),'/www/server/panel/vhost/nginx')
+            with self.assertRaises(scope['GuardError']): scope['global_http_slot'](root.replace('http {','stream {'),'example.test')
+            with self.assertRaises(scope['GuardError']): scope['global_http_slot'](root.replace('events {}','stream { include /etc/nginx/conf.d/*.conf; } events {}'),'example.test')
+    def test_panel_adapter_known_layout_fixtures(self):
+        for p in ('/www/server/panel/vhost/nginx/example.test.conf','/home/user/conf/web/example.test/nginx.conf','/home/user/conf/web/nginx.example.test.conf'):
+            dump='# configuration file '+p+':\nserver { listen 80; server_name example.test; root /var/www/example.test; }\n'
+            self.assertEqual(scope['fastpanel_targets'](dump,'example.test'),[(p,('127.0.0.1',80))])
+            with self.assertRaises(scope['GuardError']): scope['fastpanel_targets'](dump.replace('server_name example.test','server_name example.test other.test'),'example.test')
+    def test_runtime_refuses_different_master(self):
+        with patch.dict(scope,{'required':lambda *a:'MainPID=123','read_bytes':lambda *a:b'nginx: master process /usr/sbin/nginx -c /tmp/custom.conf'}), patch.object(os,'readlink',return_value='/tmp/other/nginx'):
+            with self.assertRaises(scope['GuardError']): scope['validate_nginx_runtime']()
+    def test_route_sample_status_and_window(self):
+        def stamp(minute): return time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime((NOW//60+minute)*60))
+        rows=[line('192.0.2.1',path='/index.php',stamp=stamp(-6))]
+        rows += [line('192.0.2.1',path='/index.php?i=hidden',stamp=stamp(-5),status='429')]
+        rows += [line('192.0.2.1',path='/index.php',stamp=stamp(-1),status='200')]
+        rows += [line('192.0.2.1',path='/index.php',stamp=stamp(-1),status='503')]
+        rows += [line('192.0.2.1',path='/login.php',stamp=stamp(-1))]
+        rows += [line('192.0.2.1',path='/index.php',stamp=stamp(0))]
+        a=scope['route_sample'](rows,NOW,'/index.php')
+        self.assertEqual(a['codes'],{'429':1,'200':1,'503':1})
+        self.assertTrue(a['boundary_coverage']); self.assertNotIn('hidden',str(a))
+        self.assertFalse(scope['route_sample'](rows[2:4],NOW,'/index.php')['boundary_coverage'])
+    def test_measurement_menu_read_only(self):
+        choices=['2','7']; calls=[]
+        with patch.dict(scope,{'tty_choice':lambda p:choices.pop(0),'measurement_report':calls.append,'state_setup':lambda:self.fail('write')}):
+            self.assertIsNone(scope['startup_menu']('example.test'))
+        self.assertEqual(calls,['example.test'])
+    def test_behavior_rotating_clients_and_prior_traffic(self):
+        def stamp(minute): return time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime((NOW//60+minute)*60+10))
+        rows=[]
+        for m in range(-20,-5):
+            rows.extend(line('192.0.2.1',path='/index.php',stamp=stamp(m)) for _ in range(10))
+        for m in range(-5,0):
+            rows.extend(line('192.0.2.%d'%(1+i%200),'Agent/%d'%i,path='/index.php',status='503' if i%5==0 else '200',stamp=stamp(m)) for i in range(180))
+            rows.extend(line('192.0.2.1',path='/admin/index.php',stamp=stamp(m)) for _ in range(200))
+        got=scope['behavioral_candidates'](rows,NOW)
+        self.assertEqual(len(got),1); self.assertEqual(got[0]['route'],'/index.php')
+        self.assertEqual(got[0]['requests'],900)
+        self.assertEqual(got[0]['baseline_rpm'],10)
+        self.assertEqual(got[0]['suggested_rate'],2)
+    def test_behavior_single_logged_source_and_exclusions(self):
+        rows=[]
+        for m in range(-5,0):
+            stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime((NOW//60+m)*60+10))
+            rows.extend(line('192.0.2.10','client/%d'%i,path='/forum.php',status='503',stamp=stamp) for i in range(180))
+            rows.extend(line('192.0.2.10',path='/login.php',stamp=stamp) for _ in range(200))
+            rows.extend(line('192.0.2.10',path='/api/foo.php',stamp=stamp) for _ in range(200))
+        got=scope['behavioral_candidates'](rows,NOW)
+        self.assertEqual([x['route'] for x in got],['/forum.php'])
+        self.assertEqual(got[0]['ips'],1); self.assertIsNone(got[0]['baseline_rpm'])
+        self.assertFalse(scope['behavioral_candidates']([line('192.0.2.10',path='/forum.php')]*900,NOW))
+    def test_behavior_route_policy_live_nginx(self):
+        if not pathlib.Path('/usr/sbin/nginx').exists(): self.skipTest('nginx missing')
+        for observe in (False,True):
+            with tempfile.TemporaryDirectory() as td:
+                p=pathlib.Path(td); (p/'www').mkdir()
+                for name in ('index.php','other.php','login.php'): (p/'www'/name).write_text('ok')
+                sock=socket.socket(); sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]; sock.close()
+                with patch.dict(scope,{'POLICY':'rate','RATE':1,'OBSERVE':observe}):
+                    files=scope['behavior_config_files']('example.test',[{'kind':'route','route':'/index.php'}],[(str(p/'snippet.conf'),('127.0.0.1',port))],[])
+                (p/'map.conf').write_bytes(files[0][1]); (p/'snippet.conf').write_bytes(files[1][1])
+                loc=' location / { root '+td+'/www; } '
+                (p/'nginx.conf').write_text('pid '+td+'/nginx.pid; error_log '+td+'/error.log; events {} http { access_log off; include '+td+'/map.conf; server { listen 127.0.0.1:'+str(port)+'; server_name example.test; include '+td+'/snippet.conf; '+loc+' } server { listen 127.0.0.1:'+str(port)+'; server_name other.test; '+loc+' } }')
+                args=['/usr/sbin/nginx','-p',td+'/', '-c',str(p/'nginx.conf')]
+                subprocess.check_call(args+['-t']); proc=subprocess.Popen(args+['-g','daemon off; master_process off;'])
+                try:
+                    time.sleep(.2)
+                    def req(host,path,ua):
+                        return subprocess.check_output(['curl','-q','--noproxy','*','-s','-o','/dev/null','-w','%{http_code}','-H','Host: '+host,'-A',ua,'http://127.0.0.1:%d%s'%(port,path)]).decode()
+                    codes=[req('example.test','/index.php?i='+str(i),'agent/'+str(i)) for i in range(12)]
+                    if observe: self.assertEqual(set(codes),{'200'})
+                    else: self.assertIn('429',codes)
+                    self.assertIn('200',codes)
+                    self.assertEqual(req('example.test','/other.php','agent/1'),'200')
+                    self.assertEqual(req('example.test','/login.php','agent/1'),'200')
+                    self.assertEqual(req('example.test','/index.php?rest_route=/api','agent/1'),'200')
+                    self.assertEqual(req('other.test','/index.php','agent/1'),'200')
+                finally: proc.terminate(); proc.wait(timeout=5)
     def test_startup_exit_does_not_scan_or_write(self):
         for choice in ('','0'):
             with patch.object(scope['sys'],'argv',['guard']), patch.dict(scope,{'tty_choice':lambda p:choice,'inspect':lambda d:self.fail('scan before choice'),'detect_backend':lambda:self.fail('probe before choice'),'state_setup':lambda:self.fail('write')}):
@@ -385,11 +522,11 @@ class Tests(unittest.TestCase):
             files=[(global_path,b'global'),(target,b'vhost')]
             def fake_dump():
                 return ''.join('# configuration file '+f+':\nbody\n' for f,_ in files if os.path.exists(f))
-            with patch.dict(scope,{'STATE':td,'trusted_dir':lambda p:None,'nginx_dump':fake_dump,'target_includes':lambda d,n:[(target,('127.0.0.1',80))],'config_files':lambda *a:files,'required':lambda *a:'','cpu':lambda:None,'http_probe':lambda *a:'200 0.1','time':type('T',(),{'sleep':staticmethod(lambda s:None)})}):
+            with patch.dict(scope,{'STATE':td,'trusted_dir':lambda p:None,'nginx_dump':fake_dump,'validate_nginx_runtime':lambda:'123','global_http_slot':lambda d,n:scope['GLOBAL'],'target_includes':lambda d,n:[(target,('127.0.0.1',80))],'config_files':lambda *a:files,'required':lambda *a:'','cpu':lambda:None,'http_probe':lambda *a:'200 0.1','time':type('T',(),{'sleep':staticmethod(lambda s:None)})}):
                 with self.assertRaises(scope['GuardError']): scope['apply']('example.test',[{'ua':UA,'route':'/viewforum.php'}],[])
                 self.assertFalse(any(os.path.exists(f) for f,_ in files)); self.assertFalse(os.path.exists(manifest))
             def probe(d,l,ua,r): return '403 0.01' if ua==UA else '200 0.1'
-            with patch.dict(scope,{'STATE':td,'trusted_dir':lambda p:None,'nginx_dump':fake_dump,'target_includes':lambda d,n:[(target,('127.0.0.1',80))],'config_files':lambda *a:files,'required':lambda *a:'','cpu':lambda:None,'http_probe':probe,'time':type('T',(),{'sleep':staticmethod(lambda s:None)})}):
+            with patch.dict(scope,{'STATE':td,'trusted_dir':lambda p:None,'nginx_dump':fake_dump,'validate_nginx_runtime':lambda:'123','global_http_slot':lambda d,n:scope['GLOBAL'],'target_includes':lambda d,n:[(target,('127.0.0.1',80))],'config_files':lambda *a:files,'required':lambda *a:'','cpu':lambda:None,'http_probe':probe,'time':type('T',(),{'sleep':staticmethod(lambda s:None)})}):
                 scope['apply']('example.test',[{'ua':UA,'route':'/viewforum.php'}],[])
                 self.assertTrue(all(os.path.exists(f) for f,_ in files)); self.assertTrue(os.path.exists(manifest))
                 self.assertEqual(__import__('json').loads(pathlib.Path(manifest).read_text())['phase'],'active')

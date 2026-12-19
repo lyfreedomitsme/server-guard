@@ -1,3 +1,14 @@
+0.16.0: fault-injection tests and extended same-route distinct-source benchmark added; verify current CI.
+0.14.0: six CI jobs passed: https://github.com/lyfreedomitsme/server-guard/actions/runs/50491514225
+
+0.14.0: conditional panel/runtime adapters and narrow source-route policies, verify exact revision CI.
+0.13.0: six CI jobs passed; AlmaLinux 8 57 tests; isolated benchmark 120 -> 5 flood backend hits, normal 30/30 and login 10/10; https://github.com/lyfreedomitsme/server-guard/actions/runs/50490997399
+
+0.13.0: added before/after route measurement and isolated Nginx benchmark. Verify final CI.
+0.12.0: all six jobs passed: https://github.com/lyfreedomitsme/server-guard/actions/runs/50490689153
+
+0.12.0: behavioral detector and offline benchmark added; verify current CI results before release.
+
 0.11.1: final menu and safety regression tests; check GitHub Actions for this revision. First audit revision passed all six CI jobs: https://github.com/lyfreedomitsme/server-guard/actions/runs/50488995953
 
 0.11.0: unified interactive menu and default quick scan; verify final commit in GitHub Actions before release.

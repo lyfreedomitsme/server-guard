@@ -1,0 +1,5 @@
+# Security and deployment scope
+
+Server Guard executes as root to modify only its own web-server snippets and root-owned transaction journals. No SSH, firewall, routing, database or package changes are performed. Do not pipe unreviewed mutable remote code into a root shell; for production use a reviewed immutable commit, download completely, verify the SHA-256 from a trusted source, inspect the script and run it. A checksum downloaded from the same untrusted source is not independent authentication.
+
+Report security problems privately to the repository maintainer; include a minimal synthetic reproducer and version/commit. Do not post client logs, credentials or sensitive URLs. If a transaction is interrupted, use the same reviewed script and menu 3 or --rollback DOMAIN. Pending journals retain intended files; a failed reload may require manual verification. No guarantee against SIGKILL, disk/power loss, compromised root, unknown panel layouts or volumetric attacks. Never apply a route-wide policy without reviewing legitimate traffic impact. Prefer observation when uncertain. Actual staging tests and independent review are release gates.
