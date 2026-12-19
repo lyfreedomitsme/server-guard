@@ -13,6 +13,28 @@ def line(ip, ua=UA,path='/viewforum.php?token=hidden',status='200',stamp=STAMP):
 class Tests(unittest.TestCase):
     def setUp(self):
         scope.update(BACKEND='nginx',POLICY='block',RATE=5,ALLOW=[],TTL=0,EXTRA_INCLUDE=None,EXTRA_LOG=None,VERIFY_DNS=False,CF_CHECK=False,EXTERNAL_EXPIRY=False,WORDPRESS=False,OBSERVE=False,HISTORY=None,AUTO_SCAN=False,VERBOSE=True,PROXY_IP=None,QUICK=False,SCAN_SECONDS=20,SCAN_PARTIAL=False,MENU_HINTS=[])
+    def test_startup_exit_does_not_scan_or_write(self):
+        for choice in ('','0'):
+            with patch.object(scope['sys'],'argv',['guard']), patch.dict(scope,{'tty_choice':lambda p:choice,'inspect':lambda d:self.fail('scan before choice'),'detect_backend':lambda:self.fail('probe before choice'),'state_setup':lambda:self.fail('write')}):
+                scope['main']()
+    def test_startup_cleanup_all_is_explicit(self):
+        for confirm,want in [('n',[]),('y',['a.test','b.test'])]:
+            choices=['3','1',confirm]; removed=[]
+            profiles=[('a.test',{'files':[]},'a'),('b.test',{'files':[]},'b')]
+            with patch.object(os,'geteuid',return_value=0), patch.object(scope['sys'],'argv',['guard']), patch.dict(scope,{'tty_choice':lambda p:choices.pop(0),'complete_inventory':lambda:profiles,'state_setup':lambda:os.open('/dev/null',os.O_RDONLY),'rollback':removed.append,'inspect':lambda d:self.fail('cleanup must not scan')}):
+                scope['main']()
+            self.assertEqual(removed,want)
+    def test_startup_advanced_no_implicit_apply(self):
+        choices=['2','3']; called=[]
+        with patch.object(scope['sys'],'argv',['guard']), patch.dict(scope,{'tty_choice':lambda p:choices.pop(0),'diagnostics_menu':lambda d,a:called.append(a),'inspect':lambda d:self.fail('unexpected scan'),'state_setup':lambda:self.fail('write')}):
+            scope['main']()
+        self.assertEqual(called,['3'])
+    def test_multiple_listener_refusal_and_probe_list(self):
+        dump='# configuration file /etc/nginx/site.conf:\nserver { listen 80; listen [::]:443 ssl; server_name example.test; include /etc/nginx/site.d/example.test/*.conf; }\n'
+        targets=scope['target_includes'](dump,'example.test')
+        self.assertEqual(set(l for _,l in targets),{('127.0.0.1',80),('::1',443)})
+        self.assertEqual(len(scope['config_files']('example.test',[{'ua':UA}],targets)),2)
+        with self.assertRaises(scope['GuardError']): scope['target_includes'](dump.replace('listen [::]:443 ssl','listen 8888'),'example.test')
     def test_safety_fifo_and_log_record_bounds(self):
         with tempfile.TemporaryDirectory() as td:
             p=pathlib.Path(td)/'fifo'
@@ -120,7 +142,7 @@ class Tests(unittest.TestCase):
             files=scope['fastpanel_config_files']('example.test',[{'ua':UA,'route':'/index.php','proxy':'192.0.2.10'}],targets,[])
             self.assertEqual(len(files),1)
             self.assertTrue(files[0][0].startswith('/etc/nginx/conf.d/server-guard-'))
-            self.assertIn(b'$server_name:$host:$remote_addr:$request_method:$uri:$http_user_agent',files[0][1])
+            self.assertIn(b'$server_name:$host:$remote_addr:$request_method:$request_uri:$http_user_agent',files[0][1])
             self.assertNotIn(b'limit_req_zone $binary_remote_addr',files[0][1])
             self.assertNotIn(b'limit_req_status 429;',files[0][1])
             self.assertIn(b'limit_req_status 429;',scope['shared_settings']('rate')[1])
@@ -266,7 +288,7 @@ class Tests(unittest.TestCase):
             seen.append((domain,scope['AUTO_SCAN'],scope['WORDPRESS']))
             return []
         for args,expected in [([],('',True,True)),(['--php-only'],('',False,False)),(['--wordpress'],('',True,True))]:
-            with patch.object(scope['sys'],'argv',['guard']+args), patch.dict(scope,{'inspect':inspect,'print_platform':lambda:None,'detect_backend':lambda:'nginx','cpu':lambda:None,'managed_profiles':lambda d:[],'tty_choice':lambda p:'','state_setup':lambda:self.fail('unexpected write')}):
+            with patch.object(scope['sys'],'argv',['guard']+args), patch.dict(scope,{'inspect':inspect,'print_platform':lambda:None,'detect_backend':lambda:'nginx','cpu':lambda:None,'managed_profiles':lambda d:[],'tty_choice':lambda p:'1','state_setup':lambda:self.fail('unexpected write')}):
                 scope['main']()
             self.assertEqual(seen[-1],expected)
     def test_multiple_candidates_no_implicit_choice(self):
@@ -333,6 +355,8 @@ class Tests(unittest.TestCase):
                     self.assertEqual(req(UA,'/image.jpg'),'200')
                     self.assertEqual(req(UA,'/wp-login.php'),'200')
                     self.assertEqual(req(UA,'/wp-json/wp/v2/posts'),'200')
+                    self.assertEqual(req(UA,'/admin/dashboard'),'200')
+                    self.assertEqual(req(UA,'/ispmgr'),'200')
                     self.assertEqual(req('Mozilla/5.0','/tag/example'),'200')
                 finally: proc.terminate(); proc.wait(timeout=5)
                 if observe: self.assertIn('dry run',(p/'error.log').read_text())
@@ -368,6 +392,7 @@ class Tests(unittest.TestCase):
             with patch.dict(scope,{'STATE':td,'trusted_dir':lambda p:None,'nginx_dump':fake_dump,'target_includes':lambda d,n:[(target,('127.0.0.1',80))],'config_files':lambda *a:files,'required':lambda *a:'','cpu':lambda:None,'http_probe':probe,'time':type('T',(),{'sleep':staticmethod(lambda s:None)})}):
                 scope['apply']('example.test',[{'ua':UA,'route':'/viewforum.php'}],[])
                 self.assertTrue(all(os.path.exists(f) for f,_ in files)); self.assertTrue(os.path.exists(manifest))
+                self.assertEqual(__import__('json').loads(pathlib.Path(manifest).read_text())['phase'],'active')
                 scope['rollback']('example.test')
                 self.assertFalse(any(os.path.exists(f) for f,_ in files)); self.assertFalse(os.path.exists(manifest))
     def test_confirmation_defaults_no(self):

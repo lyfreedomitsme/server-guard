@@ -4,9 +4,9 @@ set -o pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C PYTHONIOENCODING=utf-8
 cd / || exit 1
 unset PYTHONPATH PYTHONHOME PYTHONSTARTUP
-if command -v python3 >/dev/null 2>&1; then PY=python3
-elif command -v python2.7 >/dev/null 2>&1; then PY=python2.7
-elif command -v python >/dev/null 2>&1 && python -c 'import sys; sys.exit(0 if sys.version_info[:2] >= (2,7) else 1)' ; then PY=python
+if PY=$(type -P python3); then :
+elif PY=$(type -P python2.7); then :
+elif PY=$(type -P python) && /usr/bin/env -i PATH="$PATH" LC_ALL=C "$PY" -s -B -c 'import sys; sys.exit(0 if sys.version_info[:2] >= (2,7) else 1)'; then :
 else echo 'Server Guard needs Python 2.7 or 3 (no automatic package installs).' >&2; exit 1; fi
 exec /usr/bin/env -i PATH="$PATH" LC_ALL=C PYTHONIOENCODING=utf-8 "$PY" -s -B - "$@" <<'PY'
 # -*- coding: utf-8 -*-
@@ -97,11 +97,11 @@ def protected_path(raw):
     path=raw.split('?',1)[0]
     return bool(MANAGEMENT_RE.search(path) or '%' in path or '..' in path or '//' in path or '\\' in path)
 def protect_target(domain,body):
-    if PANEL_HOST.match(domain) or PANEL_UPSTREAM.search(body): fail('Management host or panel upstream; no automatic protection')
+    if PANEL_HOST.match(domain) or PANEL_UPSTREAM.search(body) or '/modules-includes/nginx_proxy/' in body: fail('Management host or panel upstream; no automatic protection')
 def regular_open(path):
-    flag=getattr(os,'O_PATH',0)
+    flag=getattr(os,'O_PATH',0o10000000) # Linux O_PATH, also when old Python lacks the constant
     if flag:
-        check=os.open(path,flag)
+        check=os.open(path,flag|os.O_NOFOLLOW)
         try:
             st=os.fstat(check)
             if not stat.S_ISREG(st.st_mode): fail('Not a regular file: '+repr(path))
@@ -528,6 +528,11 @@ def trusted_dir(p):
         if p=='/': break
         p=os.path.dirname(p)
 
+def fsync_directory(path):
+    fd=os.open(path,os.O_RDONLY|getattr(os,'O_DIRECTORY',0))
+    try: os.fsync(fd)
+    finally: os.close(fd)
+
 def atomic_new(path, data, mode=0o644):
     parent=os.path.dirname(path); trusted_dir(parent)
     if os.path.lexists(path): fail('Will not overwrite '+path)
@@ -536,7 +541,26 @@ def atomic_new(path, data, mode=0o644):
         with os.fdopen(fd,'wb') as f:
             os.fchmod(f.fileno(),mode); f.write(data); f.flush(); os.fsync(f.fileno())
         os.link(tmp,path) # Atomic, fails if destination already exists.
+        try: fsync_directory(parent)
+        except BaseException:
+            os.unlink(path); raise
     finally: os.unlink(tmp)
+
+def finish_manifest(path,record):
+    # All file writes are recorded before apply. A pending journal is never
+    # advertised as verified protection even after an abrupt disconnect.
+    parent=os.path.dirname(path); trusted_dir(parent)
+    old=json.dumps(record).encode('ascii')
+    st=os.lstat(path)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_mode & 0o077 or read_bytes(path)!=old: fail('Pending transaction journal changed')
+    committed=dict(record); committed['phase']='active'
+    fd,tmp=tempfile.mkstemp(prefix='.sg-state-',dir=parent)
+    try:
+        with os.fdopen(fd,'wb') as f:
+            os.fchmod(f.fileno(),0o600); f.write(json.dumps(committed).encode('ascii')); f.flush(); os.fsync(f.fileno())
+        os.rename(tmp,path); fsync_directory(parent)
+    finally:
+        if os.path.lexists(tmp): os.unlink(tmp)
 
 def nginx_dump():
     required(['nginx','-t']); return required(['nginx','-T'])
@@ -569,6 +593,20 @@ def nginx_server_blocks(body):
     if stack or words: fail('Unrecognized nginx configuration nesting')
     return blocks,includes
 
+def parse_listener(words):
+    if len(words)<2 or 'default_server' in words[2:] or 'default' in words[2:]: fail('Default or invalid vhost listener')
+    value=words[1]
+    m=re.match(r'^(?:(\d{1,3}(?:\.\d{1,3}){3}|\*):)?(80|443)$',value)
+    if m:
+        ip,port=m.groups()
+        if ip not in (None,'*','0.0.0.0') and not ip_bytes(ip): fail('Invalid IPv4 listener')
+        return (ip if ip not in (None,'*','0.0.0.0') else '127.0.0.1',int(port))
+    m=re.match(r'^\[([0-9a-fA-F:]+)\]:(80|443)$',value)
+    if m:
+        ip,port=m.groups(); parsed=ip_bytes(ip)
+        if parsed and parsed[0]==socket.AF_INET6: return ('::1' if ip=='::' else ip,int(port))
+    fail('Non-web or unsupported listener; automatic protection refused: '+value)
+
 def target_includes(dump,domain):
     de=re.escape(domain); user=r'[A-Za-z0-9_-]+'
     allowed=re.compile(r'^/home/'+user+r'/conf/web/(?:(?:s?nginx\.'+de+r'\.conf\*?)|(?:'+de+r'/nginx(?:\.ssl)?\.conf_?\*))$')
@@ -590,17 +628,11 @@ def target_includes(dump,domain):
         dest=pattern[:-6]+'server_guard.conf' if pattern.endswith('/*.conf') else pattern[:-1]+('server_guard' if pattern.endswith('_*') else '_server_guard')
         if not os.path.isabs(dest) or patterns.count(pattern)!=1: fail('Shared or relative include: '+pattern)
         if any(other!=pattern and fnmatch.fnmatchcase(dest,other) for other in patterns): fail('Overlapping include patterns for '+dest)
-        listeners=[]
-        for x in direct:
-            if x[0]!='listen' or len(x)<2: continue
-            if 'default_server' in x[2:] or 'default' in x[2:]: fail('Default vhost requires manual integration')
-            m=re.match(r'^(?:(\d{1,3}(?:\.\d{1,3}){3}|\*):)?(80|443)$',x[1])
-            if m:
-                ip,port=m.groups(); listeners.append((ip if ip not in (None,'*','0.0.0.0') else '127.0.0.1',int(port)))
-        if not listeners: fail('No supported IPv4 HTTP(S) listener: '+file)
-        results.append((dest,listeners[0]))
+        listeners=[parse_listener(x) for x in direct if x[0]=='listen']
+        if not listeners: fail('No supported HTTP(S) listener: '+file)
+        if any(p==dest for p,_ in results): fail('Duplicate vhost destination')
+        results.extend((dest,listener) for listener in sorted(set(listeners)))
     if not results: fail('No supported active vhost for '+domain)
-    if len(set(p for p,_ in results))!=len(results): fail('Duplicate vhost destination')
     return results
 
 def safe_regex(ua):
@@ -630,18 +662,11 @@ def fastpanel_targets(dump,domain):
             if not redirects:
                 if panel=='FastPanel' and [x for x in direct if x==['include',file[:-5]+'.includes']]!=[['include',file[:-5]+'.includes']]:
                     fail('Expected dedicated FastPanel include missing: '+file)
-                if panel=='ISPmanager' and not any(x[0]=='root' or x[:2]==['set','$root_path'] for x in direct): fail('Unrecognized ISPmanager application layout')
+                if panel=='ISPmanager' and not any(x[0]=='root' or x[:2]==['set','$root_path'] or (x[0]=='include' and len(x)==2 and '/vhosts-resources/'+domain+'/' in x[1]) for x in direct): fail('Unrecognized ISPmanager application layout')
                 have_application=True
-            listeners=[]
-            for x in direct:
-                if x[0]!='listen': continue
-                if len(x)<2 or 'default_server' in x[2:] or 'default' in x[2:]: fail('Unsupported FastPanel listener: '+file)
-                m=re.match(r'^(?:(\d{1,3}(?:\.\d{1,3}){3}|\*):)?(80|443)$',x[1])
-                if not m: fail('Unsupported FastPanel listener: '+file)
-                ip,port=m.groups()
-                listeners.append((ip if ip not in (None,'*','0.0.0.0') else '127.0.0.1',int(port)))
-            if not listeners: fail('No supported FastPanel listener: '+file)
-            targets.extend((file,l) for l in listeners)
+            listeners=[parse_listener(x) for x in direct if x[0]=='listen']
+            if not listeners: fail('No supported panel listener: '+file)
+            targets.extend((file,l) for l in sorted(set(listeners)))
     if not targets or not have_application: fail('No dedicated FastPanel application vhost for '+domain)
     if len(set(l for _,l in targets))!=len(targets): fail('Ambiguous FastPanel listeners')
     return targets
@@ -662,7 +687,7 @@ def proxy_config_files(domain,profiles,targets,http_scope=False,shared=False):
     host=domain.replace('.', '[.]')
     peer=PROXY_IP.replace('.', '[.]')
     rows=['# Managed by Server Guard '+VERSION,
-          'map "$server_name:$host:$remote_addr:$request_method:$uri:$http_user_agent" $'+tag+'_key {',
+          'map "$server_name:$host:$remote_addr:$request_method:$request_uri:$http_user_agent" $'+tag+'_key {',
           '    default "";']
     seen=set()
     for g in profiles:
@@ -670,12 +695,12 @@ def proxy_config_files(domain,profiles,targets,http_scope=False,shared=False):
         if g.get('proxy')!=PROXY_IP or not ROUTE.match(route) or protected_path(route) or not eligible_ua(ua): fail('Unsafe proxy profile')
         if (ua,route) in seen: continue
         seen.add((ua,route))
-        rows.append('    "~^(?:www[.])?'+host+':(?:www[.])?'+host+':'+peer+':(?:GET|HEAD):'+route.replace('.','[.]')+':'+safe_regex(ua)+'$" flood;')
+        rows.append('    "~^(?:www[.])?'+host+':(?:www[.])?'+host+':'+peer+':(?:GET|HEAD):'+route.replace('.','[.]')+'(?:[?][^ ]*)?:'+safe_regex(ua)+'$" flood;')
     rows+=['}','limit_req_zone $'+tag+'_key zone='+tag+'_zone:1m rate='+str(RATE)+'r/s;']
     snippet=rate_snippet(tag,shared)
     if http_scope: rows+=snippet
     files=[(path,('\n'.join(rows)+'\n').encode('ascii'))]
-    if not http_scope: files.extend((p,('\n'.join(snippet)+'\n').encode('ascii')) for p,_ in targets)
+    if not http_scope: files.extend((p,('\n'.join(snippet)+'\n').encode('ascii')) for p in sorted(set(x[0] for x in targets)))
     return files
 
 def fastpanel_config_files(domain,profiles,targets,crawlers):
@@ -770,11 +795,13 @@ def config_files(domain, profiles, targets, crawlers=()):
     # Regex entries bypass map hash size issues on old Nginx.
     rows=['# Managed by Server Guard '+VERSION,'map $http_user_agent $'+tag+'_ua {','    default 0;']
     for g in profiles: rows.append('    "~^'+safe_regex(g['ua'])+'$" 1;')
-    rows+=['}','map $uri $'+tag+'_management {','    default 0;','    "~*'+MANAGEMENT_PATTERN+'" 1;','}']
+    rows+=['}','map $uri $'+tag+'_management_normalized {','    default 0;','    "~*'+MANAGEMENT_PATTERN+'" 1;','}',
+           'map $request_uri $'+tag+'_management_original {','    default 0;','    "~*'+MANAGEMENT_PATTERN+'" 1;','    "~^/[^?]*%" 1;','    "~^/[^?]*[.][.]" 1;','}',
+           'map "$'+tag+'_management_normalized:$'+tag+'_management_original" $'+tag+'_management {','    default 1;','    "0:0" 0;','}']
     if WORDPRESS:
         rows+=['map "$request_method:$request_uri" $'+tag+'_php {','    default 0;','    "~*[?&]rest_route=" 0;','    "~*^(GET|HEAD):'+WP_PATTERN[1:]+'" 1;','}']
     else:
-        rows+=['map $uri $'+tag+'_php {','    default 0;','    "~*[.]php(/|$)" 1;','}']
+        rows+=['map "$request_method:$request_uri" $'+tag+'_php {','    default 0;','    "~*^(GET|HEAD):/[^?]*[.]php(?:/|[?]|$)" 1;','}']
     rows+=['map "$'+tag+'_ua:$'+tag+'_php" $'+tag+'_block {','    default 0;','    "1:1" 1;','}']
     if crawlers:
         if not set(crawlers).issubset(set(KNOWN_CRAWLERS)): fail('Unknown crawler')
@@ -800,12 +827,15 @@ def config_files(domain, profiles, targets, crawlers=()):
         snippet=['# Managed by Server Guard '+VERSION,'if ($'+tag+'_deny = 1) { return 403; }']
     if crawlers and POLICY=='block': snippet.append('if ($'+tag+'_named = 1) { return 403; }')
     files=[(global_path, ('\n'.join(rows)+'\n').encode('ascii'))]
-    files.extend((p,('\n'.join(snippet)+'\n').encode('ascii')) for p,_ in targets)
+    files.extend((p,('\n'.join(snippet)+'\n').encode('ascii')) for p in sorted(set(x[0] for x in targets)))
     return files
 
 def http_probe(domain, listener, ua, route):
-    ip,port=listener; url=('https' if port==443 else 'http')+'://'+domain+route
-    rc,out,_=command(['curl','-q','--noproxy','*','-ksS','--connect-timeout','4','--max-time','12','-o','/dev/null','-w','%{http_code} %{time_total}','--resolve','%s:%d:%s'%(domain,port,ip),'-A',ua,url],15)
+    ip,port=listener
+    if not valid_domain(domain) or port not in (80,443) or not ip_bytes(ip) or not route.startswith('/') or any(c in route for c in ('\r','\n',' ')): fail('Unsafe health probe')
+    address='['+ip+']' if ':' in ip else ip
+    url=('https' if port==443 else 'http')+'://'+domain+route
+    rc,out,_=command(['curl','-q','--noproxy','*','-ksS','--connect-timeout','4','--max-time','12','-o','/dev/null','-w','%{http_code} %{time_total}','--resolve','%s:%d:%s'%(domain,port,address),'-A',ua,url],15)
     return out.strip() if not rc and re.match(r'^\d{3} [0-9.]+$',out.strip()) else '000 timeout/error'
 
 def cpu():
@@ -843,7 +873,7 @@ def rollback_files(files):
         if os.path.lexists(p):
             trusted_dir(os.path.dirname(p)); st=os.lstat(p)
             if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or read_bytes(p)!=data: fail('Changed file, refusing to remove: '+p)
-            os.unlink(p)
+            os.unlink(p); fsync_directory(os.path.dirname(p))
 
 
 def apache_runtime():
@@ -913,8 +943,8 @@ def apache_plan(domain,profiles,crawlers):
             listeners=[]
             for value in addr.split():
                 match=re.match(r'^(?:(\d{1,3}(?:\.\d{1,3}){3}|\*):)(80|443)$',value)
-                if match:
-                    ip,port=match.groups(); listeners.append((ip if ip not in ('*','0.0.0.0') else '127.0.0.1',int(port)))
+                if not match: fail('Unsupported Apache listener: '+value)
+                ip,port=match.groups(); listeners.append((ip if ip not in ('*','0.0.0.0') else '127.0.0.1',int(port)))
             if len(listeners)!=1: fail('Apache adapter requires one explicit IPv4 HTTP(S) listener per vhost')
             targets.append((dest,listeners[0],pattern))
     if not targets: fail('No supported Apache vhost with dedicated include')
@@ -980,7 +1010,7 @@ def rollback(domain):
         except Exception:
             RUN_RESULT='Правила сняты с диска; reload не подтверждён. Журнал сохранён; повторите --rollback.'
             raise
-        os.unlink(path)
+        os.unlink(path); fsync_directory(STATE)
     RUN_RESULT='Защита снята, проверка и reload выполнены: '+domain; print('ROLLED BACK',domain)
 
 def managed_profiles(domain=''):
@@ -1029,7 +1059,8 @@ def protection_status(domain=''):
                     if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or read_bytes(path)!=body.encode('ascii'): verified=False
                 except (GuardError,OSError,IOError,ValueError,TypeError,AttributeError): verified=False
             mode=data.get('mode','legacy')
-            if not verified: status='НЕ ПОДТВЕРЖДЕНА: файлы отсутствуют или изменены'
+            if data.get('phase')=='pending': status='НЕ ПОДТВЕРЖДЕНА: незавершенная транзакция; используйте --rollback '+name
+            elif not verified: status='НЕ ПОДТВЕРЖДЕНА: файлы отсутствуют или изменены'
             elif mode=='observe': status='НАБЛЮДЕНИЕ (без отклонения запросов)'
             else: status='УСТАНОВЛЕНА (файлы совпадают с журналом)'
             print('  %s: %s'%(name,status))
@@ -1101,13 +1132,13 @@ def menu_remove(profiles):
         rollback(name)
     finally: os.close(lock)
 
-def diagnostics_menu(domain):
+def diagnostics_menu(domain,action=None):
     print('\n=== ДОПОЛНИТЕЛЬНАЯ ДИАГНОСТИКА (без изменений) ===')
     print('1) Расширенный HTTP-отчёт (топ URL, IP, боты)')
     print('2) Состояние системы и служб')
     print('3) SSH: конфигурация и недавние ошибки авторизации')
     print('0) Выход')
-    action=tty_choice('Выберите [0/1/2/3]: ')
+    if action is None: action=tty_choice('Выберите [0/1/2/3]: ')
     if action=='1':
         global VERBOSE
         old=VERBOSE; VERBOSE=True
@@ -1139,7 +1170,68 @@ def diagnostics_menu(domain):
         except GuardError as e: print('SSH audit unavailable:',e)
         print('Только диагностика. SSH, ключи, firewall и службы не изменены.')
 
-def interactive_menu(domain,candidates,proxy_allowed):
+def complete_inventory():
+    profiles=managed_profiles()
+    if os.path.lexists(STATE):
+        paths=glob.glob(os.path.join(STATE,'*.json'))
+        if len(paths)!=len(profiles): fail('Не все журналы читаются. Массовое снятие остановлено; нужна ручная проверка.')
+    return profiles
+
+def menu_remove_all():
+    global RUN_RESULT
+    profiles=complete_inventory()
+    if not profiles:
+        print('Нет профилей Server Guard.'); return
+    show_managed(profiles)
+    print('Будут сняты только перечисленные управляемые профили. Клиентские настройки не удаляются.')
+    if tty_choice('Снять ВСЕ профили Server Guard? [y/N]: ') not in ('y','yes'):
+        print('Отменено.'); return
+    lock=state_setup(); removed=[]
+    try:
+        current=complete_inventory()
+        if [(n,h) for n,_,h in current]!=[(n,h) for n,_,h in profiles]: fail('State changed since confirmation; rerun')
+        for name,_,_ in current:
+            rollback(name); removed.append(name)
+        RUN_RESULT='Все зарегистрированные профили сняты: '+str(len(removed))
+    except (Exception,KeyboardInterrupt):
+        RUN_RESULT='Массовый откат не завершен; снято %d из %d. Повторите после проверки.'%(len(removed),len(profiles))
+        print(RUN_RESULT,file=sys.stderr); raise
+    finally: os.close(lock)
+
+def startup_menu(domain):
+    print('\n========================================')
+    print(' SERVER GUARD '+VERSION+' | HTTP Anti-Flood')
+    print('========================================')
+    print('1) Анализ HTTP-флуда и установка защиты')
+    print('2) Продвинутые настройки / диагностика')
+    print('3) Очистить профиль / снять защиту')
+    print('0) Выход без изменений [по умолчанию]')
+    action=tty_choice('Выберите [0/1/2/3]: ')
+    if action=='1': return '1'
+    if action=='3':
+        if os.geteuid()!=0: print('Снятие требует root.'); return None
+        print('1) Снять все профили Server Guard')
+        print('2) Снять профиль одного сайта')
+        print('0) Отмена')
+        choice=tty_choice('Выберите [0/1/2]: ')
+        if choice=='1': menu_remove_all()
+        elif choice=='2': menu_remove(managed_profiles(domain))
+        return None
+    if action=='2':
+        print('\n=== ПРОДВИНУТЫЕ НАСТРОЙКИ ===')
+        print('1) Расширенный HTTP-отчет (URL, IP, боты)')
+        print('2) Состояние системы и служб')
+        print('3) SSH: аудит доступа и ошибок (без изменений)')
+        print('4) Защита сайта за известным обратным прокси')
+        print('5) Наблюдение HTTP без отклонения запросов')
+        print('6) Углубленный HTTP-анализ (история)')
+        print('0) Выход')
+        choice=tty_choice('Выберите [0/1/2/3/4/5/6]: ')
+        if choice in ('1','2','3'): diagnostics_menu(domain,choice); return None
+        if choice in ('4','5','6'): return {'4':'4','5':'3','6':'deep'}[choice]
+    return None
+
+def interactive_menu(domain,candidates,proxy_allowed,action=None):
     global OBSERVE,PROXY_IP,QUICK,RUN_RESULT
     profiles=managed_profiles(domain)
     if profiles:
@@ -1147,14 +1239,17 @@ def interactive_menu(domain,candidates,proxy_allowed):
         show_managed(profiles)
     installed=set(x[0] for x in profiles)
     available=[x for x in candidates if x[1]['domain'] not in installed] if not SCAN_PARTIAL else []
-    print('\n=== SERVER GUARD | ДЕЙСТВИЯ ===')
-    print('1) Установить защиту (%d кандидатов)'%len(available))
-    print('2) Снять защиту (%d профилей)'%len(profiles))
-    print('3) Наблюдение без блокировок')
-    if proxy_allowed: print('4) Анализ сайта за обратным прокси')
-    print('5) Дополнительная диагностика (HTTP / система / SSH)')
-    print('0) Выход без изменений [по умолчанию]')
-    action=tty_choice('Выберите действие [0/1/2/3/4/5]: ')
+    if action is None:
+        print('\n=== SERVER GUARD | ДЕЙСТВИЯ ===')
+        print('1) Установить защиту (%d кандидатов)'%len(available))
+        print('2) Снять защиту (%d профилей)'%len(profiles))
+        print('3) Наблюдение без блокировок')
+        if proxy_allowed: print('4) Анализ сайта за обратным прокси')
+        print('0) Выход без изменений [по умолчанию]')
+        action=tty_choice('Выберите действие [0/1/2/3/4]: ')
+    elif action=='1' and not available and proxy_allowed and MENU_HINTS:
+        print('Есть концентрированный трафик. Если сайт за известным прокси, можно уточнить профиль без IP-бана.')
+        if tty_choice('Проверить этот вариант? [y/N]: ') in ('y','yes'): action='4'
     if action=='5':
         diagnostics_menu(domain); return None
     if action=='2':
@@ -1307,16 +1402,17 @@ def apply(domain,profiles,crawlers,expected=None):
     if preflight(domain,profiles,crawlers)!=plan: fail('Configuration changed during probes; no changes made')
     path=manifest(domain)
     RUN_RESULT='Применение начато; при ошибке проверьте журнал и конфигурацию.'
-    record={'domain':domain,'expires_at':int(time.time())+TTL if TTL else 0,'backend':BACKEND,'mode':'observe' if OBSERVE else POLICY,'files':[(p,decode(body)) for p,body in files]}
+    record={'domain':domain,'phase':'pending','expires_at':int(time.time())+TTL if TTL else 0,'backend':BACKEND,'mode':'observe' if OBSERVE else POLICY,'files':[(p,decode(body)) for p,body in files]}
     if fastpanel:
         shared_path,shared_body=shared_settings(record['mode'])
         record['shared']=[shared_path,decode(shared_body)]
         record['files']=[entry for entry in record['files'] if entry[0]!=shared_path]
-    atomic_new(path,json.dumps(record).encode('ascii'),0o600)
     created=[]; reload_attempted=False
+    with cleanup_signals(): atomic_new(path,json.dumps(record).encode('ascii'),0o600)
     try:
         for p,body in files:
-            atomic_new(p,body); created.append((p,body))
+            with cleanup_signals():
+                atomic_new(p,body); created.append((p,body))
         if BACKEND=='apache':
             _,_,docs=apache_snapshot(); loaded=set(p for p,_ in docs)
         else:
@@ -1336,6 +1432,7 @@ def apply(domain,profiles,crawlers,expected=None):
             after=http_probe(domain,listener,'Mozilla/5.0','/'); print('AFTER',listener,after)
             if before[listener][0] in '23' and after[0] not in '23': fail('Normal probe regressed; reverting')
             if after[0] not in '23': print('WARNING: normal visitor health not confirmed; inspect overload and application.')
+        with cleanup_signals(): finish_manifest(path,record)
     except (Exception, KeyboardInterrupt):
         with cleanup_signals():
             RUN_RESULT='Применение прервано; журнал сохранён до подтверждения отката.'
@@ -1587,6 +1684,11 @@ def main():
     report_only=args.dry_run or (interactive and os.geteuid()!=0)
     if args.expire_only: expire_managed(); return
     if args.monitor: monitor(domain,args.interval,args.expire); return
+    menu_action=None
+    if interactive:
+        menu_action=startup_menu(domain)
+        if menu_action is None: return
+        if menu_action=='deep': QUICK=False; VERBOSE=True; report_only=True
     if BACKEND=='auto': BACKEND=detect_backend()
     if args.policy is None: POLICY='block' if BACKEND=='apache' else 'rate'
     if args.rate is not None and POLICY!='rate': parser.error('--rate is only supported by Nginx')
@@ -1594,9 +1696,9 @@ def main():
     print_platform()
     candidates=inspect(domain)
     scan_completed=monotonic_now()
-    if interactive and os.geteuid()==0:
+    if interactive and os.geteuid()==0 and not report_only:
         cpu()
-        result=interactive_menu(domain,candidates,BACKEND=='nginx' and POLICY=='rate' and AUTO_SCAN and not ALLOW and not EXTRA_INCLUDE)
+        result=interactive_menu(domain,candidates,BACKEND=='nginx' and POLICY=='rate' and AUTO_SCAN and not ALLOW and not EXTRA_INCLUDE,action=menu_action)
         if result is None: return
         if PROXY_IP: scan_completed=monotonic_now()
     else:

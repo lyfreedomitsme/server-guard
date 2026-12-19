@@ -1,6 +1,22 @@
+# Server Guard 0.11.1 — главное меню
+
+Одна команда, без установки агента и пакетов:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-guard/main/server_guard.sh | bash
+```
+
+Сначала показывается меню, без сканирования:
+1. Анализ HTTP-флуда и установка предложенной защиты после Y/N.
+2. Продвинутые настройки: расширенный отчет, система, SSH-аудит (только чтение), защита известного прокси, наблюдение, историческая диагностика.
+3. Очистка всех или одного управляемого профиля после подтверждения. Снятие не требует анализа логов. При ошибке операция останавливается и сообщает, сколько профилей снято. Чужие правила не удаляются.
+0. Выход.
+
+Профили защиты создают только небольшие конфигурационные файлы и root-only журнал в /var/lib/server-guard. Сам скрипт не устанавливается, SSH/firewall/сеть не изменяются; без агента TTL требует отдельно существующего механизма истечения. SSH hardening is deliberately not automatic. Pending journal survives incomplete apply for manual rollback; SIGKILL, disk failure and power loss cannot be fully recovered automatically. Original and normalized management URLs are excluded, unsupported vhost listeners refused, panel-by-domain configurations conservatively refused. Final symlink/nonregular logs are skipped. Supported dedicated web vhosts only; no promise of compatibility with arbitrary custom layouts.
+
 # 0.11.1 — safety audit and optional diagnostics
 
-Default remains a bounded HTTP scan. Menu 5 adds optional read-only extended HTTP, system and SSH diagnostics. No firewall or SSH changes, no automatic package installs or GeoIP downloads. DDoSer 2.0.2 by Vladislav Pavlovich (@sysadminctl) informed the optional report design: https://github.com/spoveddd/scripts/blob/main/linux/ddoser/ddoser.sh . Original implementation; no vendored source. Safer file reads, bounded command output, protected management routes, signal cleanup and removal that does not re-install rules on reload failure. ISPmanager adapter accepts only recognized dedicated /etc/nginx/vhosts/USER/DOMAIN.conf layouts; unknown layouts refuse. Test staging first. SIGKILL, kernel stalls, power loss and external panel changes cannot be guaranteed safe; retain local script and use --rollback DOMAIN. SSH audit is read-only, not SSH hardening.
+Default remains a bounded HTTP scan after choosing menu 1. Menu 2 adds optional read-only extended HTTP, system and SSH diagnostics. No firewall or SSH changes, no automatic package installs or GeoIP downloads. DDoSer 2.0.2 by Vladislav Pavlovich (@sysadminctl) informed the optional report design: https://github.com/spoveddd/scripts/blob/main/linux/ddoser/ddoser.sh . Original implementation; no vendored source. Safer file reads, bounded command output, protected management routes, signal cleanup and removal that does not re-install rules on reload failure. ISPmanager adapter accepts only recognized dedicated /etc/nginx/vhosts/USER/DOMAIN.conf layouts; unknown layouts refuse. Test staging first. SIGKILL, kernel stalls, power loss and external panel changes cannot be guaranteed safe; retain local script and use --rollback DOMAIN. SSH audit is read-only, not SSH hardening.
 
 # Server Guard 0.11.0 — быстрый анализ и интерактивное управление
 
