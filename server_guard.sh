@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Server Guard 0.16.0 — Linux / Bash 4.2+ / Python 2.7 or 3
+# Server Guard 0.18.0 — Linux / Bash 4.2+ / Python 2.7 or 3
 set -o pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C PYTHONIOENCODING=utf-8
 cd / || exit 1
@@ -13,7 +13,7 @@ exec /usr/bin/env -i PATH="$PATH" LC_ALL=C PYTHONIOENCODING=utf-8 "$PY" -s -B - 
 from __future__ import print_function
 import argparse, calendar, collections, datetime, errno, fcntl, glob, hashlib
 import json, os, re, stat, subprocess, sys, tempfile, time, socket, fnmatch, signal, contextlib, select
-VERSION = '0.16.0'
+VERSION = '0.18.0'
 BACKEND = 'nginx'
 POLICY = 'block'
 RATE = 5
@@ -192,19 +192,71 @@ def timestamp(s):
         return calendar.timegm(d.timetuple()) - (offset if z[0]=='+' else -offset)
     except (ValueError, OverflowError): return None
 
-def sample_file(path):
+# The signature report keeps its original small tail. Route analysis consumes
+# older blocks directly, without retaining a second list of decoded lines.
+ROUTE_MAX_BYTES, ROUTE_MAX_LINES = 96*1024*1024, 640000
+ROUTE_MAX_KEYS = 65536
+FAST_SECONDS = 15
+MIN_SOURCE_RPS = 6
+
+class ScanDeadline(Exception): pass
+class RouteCapacity(Exception): pass
+
+def check_budget(deadline):
+    if deadline is not None and monotonic_now()>=deadline: raise ScanDeadline()
+
+def tail_records(f,now,deadline,basic,depth):
+    """Newest first, one descriptor and one fixed EOF, including during rotation."""
+    end=os.fstat(f.fileno()).st_size
+    pos=end; carry=b''; pending=True; count=0
+    extended=False
+    floor=max(0,end-MAX_BYTES)
+    while pos:
+        check_budget(deadline)
+        start=max(floor,pos-256*1024)
+        f.seek(start)
+        block=f.read(pos-start)
+        if len(block)!=pos-start: fail('Log truncated during scan')
+        pos=start
+        parts=(block+carry).split(b'\n')
+        if pending:
+            pending=len(parts)==1
+            parts.pop()  # Ignore the partial record at EOF, even across blocks.
+        carry=parts.pop(0)[:MAX_LOG_LINE+1] if pos and parts else b''
+        for raw in reversed(parts):
+            if count==MAX_LINES and not extended:
+                if now is None or depth.get('first',now)<now//60*60-WINDOW: break
+                extended=True
+            if count>=ROUTE_MAX_LINES: break
+            count+=1
+            if count%512==0: check_budget(deadline)
+            if not 0<len(raw)<=MAX_LOG_LINE: continue
+            line=decode(raw)
+            if not extended: basic.append(line)
+            yield line
+        if not pos or count>=ROUTE_MAX_LINES: break
+        if count>=MAX_LINES or pos==floor:
+            if now is None or depth.get('first',now)<now//60*60-WINDOW: break
+            if pos<=max(0,end-ROUTE_MAX_BYTES): break
+            extended=True
+            floor=max(0,end-ROUTE_MAX_BYTES)
+    depth.update(lines=count,bytes=end-pos,extended=extended,
+                 limited=bool(pos or count>=ROUTE_MAX_LINES))
+
+def live_sample(path,now=None,deadline=None,consume=None):
+    basic=[]; depth={}
     with regular_open(path) as f:
-        size=os.fstat(f.fileno()).st_size; start=max(0,size-MAX_BYTES); f.seek(start)
-        data=f.read(min(MAX_BYTES,size-start))
-        if start:
-            cut=data.find(b'\n')
-            if cut<0: return []
-            data=data[cut+1:]
-        if not data.endswith(b'\n'):
-            cut=data.rfind(b'\n')
-            if cut<0: return []
-            data=data[:cut+1]
-        return [decode(line) for line in data.split(b'\n')[-MAX_LINES-1:-1] if 0<len(line)<=MAX_LOG_LINE]
+        lines=tail_records(f,now,deadline,basic,depth)
+        if consume is None:
+            for _ in lines: pass
+            result=None
+        else:
+            result=consume(lines,depth)
+    basic.reverse()
+    return basic,result,depth
+
+def sample_file(path):
+    return live_sample(path)[0]
 
 def history_lines(path):
     # Bounded scan of an explicitly supplied uncompressed regular log.
@@ -296,60 +348,131 @@ def behavior_query_safe(raw):
     # query names are ambiguous and intentionally out of scope.
     query=raw.partition('?')[2]
     return not BEHAVIOR_QUERY_RE.search(raw) and '%' not in query
-def route_sample(lines,now,route,peer=None):
-    if not ROUTE.match(route) or protected_path(route): fail('Unsafe measurement route')
-    end=(now//60)*60; start=end-300; cache={}; first=None; last=None
-    codes=collections.Counter()
-    for line in lines:
+def route_records(lines,now,deadline,depth):
+    """Parse once. Only retain bounded timestamp and address caches."""
+    cache={}; addresses={}; minutes=set(); stop=now//60*60
+    first=None; last=None
+    for i,line in enumerate(lines):
+        if i%512==0: check_budget(deadline)
         if len(line)>MAX_LOG_LINE: continue
         m=LOG.match(line)
         if not m: continue
         ip,stamp,method,raw,code,ua=m.groups()
-        if not ip_bytes(ip): continue
-        if stamp not in cache: cache[stamp]=timestamp(stamp)
+        if len(stamp)>64 or len(ip)>64: continue
+        if ip not in addresses:
+            parsed=ip_bytes(ip)
+            if not parsed: continue
+            if len(addresses)>=4096: addresses.clear()
+            addresses[ip]=socket.inet_ntop(parsed[0],parsed[1])
+        if stamp not in cache:
+            if len(cache)>=2048: cache.clear()
+            cache[stamp]=timestamp(stamp)
         ts=cache[stamp]
-        if ts is None: continue
-        first=ts if first is None else min(first,ts)
-        last=ts if last is None else max(last,ts)
-        if start<=ts<end and method in ('GET','HEAD') and raw.split('?',1)[0]==route and behavior_query_safe(raw) and (peer is None or ip_bytes(ip)==ip_bytes(peer)):
-            codes[code]+=1
+        if ts is None or ts>now+5: continue
+        if first is None or ts<first:
+            first=ts
+            depth['first']=ts
+        if last is None or ts>last: last=ts
+        if stop-WINDOW<=ts<stop: minutes.add(ts//60)
+        yield ts,addresses[ip],method,raw,code,ua
+    depth.update(last=last,span=last-first if first is not None else 0,minutes=len(minutes))
+
+def measurement(depth,start,end,codes):
+    first=depth.get('first'); last=depth.get('last')
     return {'start':start,'end':end,'codes':dict(codes),'requests':sum(codes.values()),
             'boundary_coverage':first is not None and first<=start and last>=end-60}
 
-def behavioral_candidates(lines,now):
-    # IPs and UAs are evidence, not attribution. Never derive firewall rules.
-    end=now//60
-    current=set(range(end-5,end))
-    previous=set(range(end-20,end-5))
-    all_minutes=collections.Counter(); by_route={}; cache={}
-    for line in lines:
-        if len(line)>MAX_LOG_LINE: continue
-        m=LOG.match(line)
-        if not m: continue
-        ip,stamp,method,raw,code,ua=m.groups()
-        if not ip_bytes(ip): continue
-        if stamp not in cache: cache[stamp]=timestamp(stamp)
-        ts=cache[stamp]
-        if ts is None: continue
+def route_sample(lines,now,route,peer=None,deadline=None,peers=None,depth=None):
+    if not ROUTE.match(route) or protected_path(route): fail('Unsafe measurement route')
+    if depth is None: depth={}
+    end=(now//60)*60; start=end-WINDOW
+    codes=collections.Counter()
+    sources=set(peers or ([peer] if peer else []))
+    for ts,ip,method,raw,code,ua in route_records(lines,now,deadline,depth):
+        if start<=ts<end and method in ('GET','HEAD') and raw.split('?',1)[0]==route and behavior_query_safe(raw) and (not sources or ip in sources):
+            codes[code]+=1
+    return measurement(depth,start,end,codes)
+
+def new_group():
+    return dict(live=collections.Counter(),prior=collections.Counter(),
+                ip=collections.Counter(),peer_minutes=collections.Counter(),
+                bands=collections.Counter(),codes=collections.Counter(),
+                ua=set(),errors=0,aborts=0,seconds=set())
+
+def record_hit(g,ip,ts,code,ua,early,group_sources,budget):
+    # Bound distinct keys across all paths. Refuse partial decisions on overflow.
+    period=ts//5 if early else ts//60
+    codes=g['codes']
+    if (ip,code) not in codes:
+        budget[0]-=1
+        if budget[0]<0: raise RouteCapacity()
+    codes[(ip,code)]+=1
+    if not (code.startswith(('2','5')) or code=='499'): return
+    if group_sources:
+        band=(ip,ts//5)
+        if band not in g['bands']:
+            budget[0]-=1
+            if budget[0]<0: raise RouteCapacity()
+        g['bands'][band]+=1
+    if early: g['seconds'].add(ts)
+    g['live'][period]+=1
+    g['ip'][ip]+=1
+    g['peer_minutes'][(ip,period)]+=1
+    if len(g['ua'])<1024 and budget[1]>0 and ua[:256] not in g['ua']:
+        g['ua'].add(ua[:256]); budget[1]-=1
+    g['errors']+=int(code.startswith('5')); g['aborts']+=int(code=='499')
+
+def repeated_sources(group,early=False):
+    # Ignore activity below the floor even when the IP appears in every minute.
+    votes=collections.Counter()
+    for (addr,band),hits in group['bands'].items():
+        if hits>=MIN_SOURCE_RPS*5: votes[addr]+=1
+    periods=collections.Counter(addr for addr,period in group['peer_minutes'])
+    peers=sorted(addr for addr,n in votes.items() if n>=3 and (early or periods[addr]>=2))
+    if not 2<=len(peers)<=128: return None
+    return peers
+
+def behavioral_candidates(lines,now,deadline=None,diagnostics=None,group_sources=False,depth=None):
+    if depth is None: depth={}
+    end=now//60; stop=end*60
+    all_minutes=collections.Counter(); by_route={}; recent={}
+    budget=[ROUTE_MAX_KEYS,32768]
+    for ts,ip,method,raw,code,ua in route_records(lines,now,deadline,depth):
         minute=ts//60
-        if minute not in current and minute not in previous: continue
+        if minute<end-20 or ts>=now: continue
         all_minutes[minute]+=1
         path=raw.split('?',1)[0]
-        if method not in ('GET','HEAD') or not ROUTE.match(path) or protected_path(raw) or not behavior_query_safe(raw): continue
-        if not (code.startswith(('2','5')) or code=='499'): continue
-        g=by_route.setdefault(path,{'live':collections.Counter(),'prior':collections.Counter(),'ip':collections.Counter(),'peer_minutes':collections.Counter(),'ua':set(),'errors':0,'aborts':0})
-        if minute in previous:
-            g['prior'][minute]+=1; continue
-        parsed=ip_bytes(ip); canonical=socket.inet_ntop(parsed[0],parsed[1])
-        g['live'][minute]+=1; g['ip'][canonical]+=1; g['peer_minutes'][(canonical,minute)]+=1
-        g['ua'].add(ua[:256])
-        g['errors']+=int(code.startswith('5')); g['aborts']+=int(code=='499')
-    # First sampled minute can be truncated by tail; do not use as reference.
+        if method not in ('GET','HEAD') or not ROUTE.match(path) or protected_path(path) or not behavior_query_safe(raw): continue
+        if path not in by_route:
+            if len(by_route)>=4096: raise RouteCapacity()
+            by_route[path]=new_group()
+        if minute<end-5:
+            if code.startswith(('2','5')) or code=='499': by_route[path]['prior'][minute]+=1
+            continue
+        if ts<stop:
+            record_hit(by_route[path],ip,ts,code,ua,False,group_sources,budget)
+        if now-FAST_SECONDS<=ts<now:
+            if path not in recent: recent[path]=new_group()
+            record_hit(recent[path],ip,ts-now%5,code,ua,True,group_sources,budget)
+    check_budget(deadline)
     first=min(all_minutes) if all_minutes else end
-    baseline_minutes=sorted(m for m in previous if m>first and all_minutes[m]>0)
-    total=sum(all_minutes[m] for m in current)
+    baseline_minutes=[m for m in range(end-20,end-5) if m>first and all_minutes[m]>0]
+    total=sum(all_minutes[m] for m in range(end-5,end))
+    if diagnostics is not None:
+        volumes=sorted((sum(g['live'].values()) for g in by_route.values() if g['live']),reverse=True)
+        if len(volumes)>=3 and sum(volumes[:10])>=600 and volumes[0]*2<sum(volumes[:10]):
+            diagnostics['multi']=(len(volumes),sum(volumes[:10]))
     out=[]
     for path,g in by_route.items():
+        check_budget(deadline)
+        early=False
+        fast=recent.get(path)
+        # Three successive complete 5-second periods, each with sustained traffic.
+        rapid=fast and len(fast['live'])==3 and min(fast['live'].values())>=500 and len(fast['seconds'])>=12
+        if rapid:
+            if diagnostics is not None: diagnostics.setdefault('rapid',[]).append(path)
+            if len(g['live'])<2 or sum(g['live'].values())<240:
+                g=fast; early=True
         n=sum(g['live'].values())
         if n<240 or len(g['live'])<2: continue
         peak=max(g['live'].values())
@@ -358,30 +481,56 @@ def behavioral_candidates(lines,now):
         concentration=peer_n*1.0/n
         agents=len(g['ua']); ips=len(g['ip'])
         score=2; reasons=['sustained volume']
-        if n*3>=total: score+=1; reasons.append('route concentration')
+        if not early and n*3>=total: score+=1; reasons.append('route concentration')
         if n>=600 and peak>=240: score+=1; reasons.append('very high sustained route volume')
         if concentration>=.75: score+=1; reasons.append('logged source concentration (may be proxy)')
         if agents>=20 and ips>=20: score+=1; reasons.append('diverse clients (not proof of attack)')
         if (g['errors']+g['aborts'])*10>=n: score+=2; reasons.append('5xx/499 pressure')
         reference=None
-        if len(baseline_minutes)>=10:
+        if early:
+            score+=2; reasons.append('rapid sample, 3 x 5s')
+        elif len(baseline_minutes)>=10:
             values=sorted(g['prior'][m] for m in baseline_minutes)
             reference=values[int((len(values)-1)*.9)]
             if peak>=max(120,reference*4): score+=2; reasons.append('spike versus earlier sampled minutes')
+        if rapid and not early:
+            score+=1; reasons.append('recent sustained high rate')
         if score<5: continue
-        proposed=max(2,min(100,int((reference*1.5+59)//60))) if reference is not None else max(2,min(100,int((peak+119)//120)))
         narrow=concentration>=.9
         matched=peer_n if narrow else n
+        peer_peak=max(g['peer_minutes'].values())
         matched_peak=max(g['peer_minutes'][(peer,m)] for m in g['live']) if narrow else peak
-        out.append({'kind':'route','route':path,'peer':peer if narrow else None,
-                    'ua':'any (exact route)','requests':matched,'dynamic':matched,'route_requests':n,
-                    'ips':ips,'peak':matched_peak,'errors':g['errors'],'aborts':g['aborts'],'agents':agents,
-                    'score':score,'reasons':reasons,'baseline_minutes':len(baseline_minutes),
-                    'baseline_rpm':reference,'suggested_rate':proposed})
+        denom=10 if early else 120
+        proposed=max(2,min(100,((peak if narrow else peer_peak)+denom-1)//denom))
+        if narrow and reference is not None: proposed=max(2,min(100,int((reference*1.5+59)//60)))
+        profile={'kind':'route','route':path,'peer':peer if narrow else None,
+                 'ua':'any (exact route)','requests':matched,'dynamic':matched,'route_requests':n,
+                 'ips':ips,'peak':matched_peak,'errors':g['errors'],'aborts':g['aborts'],'agents':agents,
+                 'score':score,'reasons':reasons,'peer_peak':peer_peak,'top_count':peer_n,
+                 'pressure':(g['errors']+g['aborts'])*10>=n,'early':early,
+                 'baseline_minutes':0 if early else len(baseline_minutes),
+                 'baseline_rpm':reference,'suggested_rate':proposed}
+        if group_sources and not narrow:
+            peers=repeated_sources(g,early)
+            if peers:
+                profile['peers']=peers
+                profile['requests']=profile['dynamic']=sum(g['ip'][addr] for addr in peers)
+                profile['peak']=max(sum(g['peer_minutes'][(addr,m)] for addr in peers) for m in g['live'])
+        if not early:
+            sources=set(profile.get('peers') or ([peer] if narrow else []))
+            codes=collections.Counter()
+            for (addr,code),count in g['codes'].items():
+                if not sources or addr in sources: codes[code]+=count
+            profile['measurement']=measurement(depth,stop-WINDOW,stop,codes)
+        out.append(profile)
     return sorted(out,key=lambda g:(-g['score'],-g['requests'],g['route']))[:5]
 
 def is_behavior(profiles):
     return any(g.get('kind')=='route' for g in profiles)
+
+def select_route(result,profile):
+    # Keep before/after metrics tied to the exact route that was reviewed.
+    return dict(result,selected=[profile],measurement=profile.get('measurement'))
 
 def analyze(lines, now):
     total=0; dynamic=0; rejected=0; groups={}; named={}; codes=collections.Counter(); routes=collections.Counter(); cache={}; search_ips=collections.Counter(); hot_ips=collections.Counter(); methods=collections.Counter(); minute_codes=collections.Counter(); wp_routes=collections.Counter(); all_ips=collections.Counter(); all_routes=collections.Counter(); ip_minutes=collections.Counter(); route_minutes=collections.Counter(); method_minutes=collections.Counter(); ip_peaks={}; route_peaks={}; method_peaks={}; wp_hint=False; agent_counts=collections.Counter(); blank_agents=0
@@ -533,12 +682,13 @@ def earlier_sample(lines,now,deadline=None):
         return result
     finally: HISTORY=old
 
-def inspect(domain):
+def inspect(domain,group_sources=False):
     global SCAN_PARTIAL,MENU_HINTS
     SCAN_PARTIAL=False; MENU_HINTS=[]
     deadline=None if HISTORY else monotonic_now()+SCAN_SECONDS
     now=int(time.time()); best={}; dns_cache={}; checked=0; warnings=0; older_hits=0
     logs=discover_logs(domain,now)
+    if not HISTORY: load_report()
     if QUICK and not HISTORY:
         print('Быстрый анализ: %d доменных логов, последние 5 минут, бюджет %d сек.'%(len(logs),SCAN_SECONDS))
         sys.stdout.flush()
@@ -546,22 +696,46 @@ def inspect(domain):
         if deadline is not None and monotonic_now()>=deadline:
             SCAN_PARTIAL=True; break
         try:
-            lines=history_lines(p) if HISTORY else sample_file(p)
+            detect_routes=AUTO_SCAN and not HISTORY and BACKEND=='nginx' and POLICY=='rate' and not PROXY_IP and not ALLOW
+            diagnostics={}
+            def consume_routes(stream,depth):
+                return behavioral_candidates(stream,now,deadline,diagnostics,group_sources,depth)
+            if HISTORY: lines=history_lines(p)
+            else:
+                lines,behavior,depth=live_sample(p,now if detect_routes else None,deadline,
+                                                 consume_routes if detect_routes else None)
             result=analyze(lines,now)
-            if AUTO_SCAN and not HISTORY and BACKEND=='nginx' and POLICY=='rate' and not PROXY_IP and not ALLOW:
-                behavior=behavioral_candidates(lines,now)
+            if detect_routes:
+                for route in sorted(diagnostics.get('rapid',[]))[:5]:
+                    print('  RAPID',d,route,'три интервала по 5 с с частотой от 100 запросов/с. Проверьте происхождение трафика.')
+                if diagnostics.get('multi'):
+                    result['signals'].append('MULTI_ROUTE: %d paths, %d requests on top 10 in completed minutes'%diagnostics['multi'])
+                if depth['lines'] or depth['limited']:
+                    print('  ROUTE_SAMPLE',d,'rows='+str(depth['lines']),'bytes_read='+str(depth['bytes']),
+                          'span_s='+str(depth['span']),'minutes_with_data=%d/5'%depth['minutes'],
+                          'extended='+str(depth['extended']),'limited='+str(depth['limited']))
+                if depth['minutes']<2 and not behavior and (depth['limited'] or result['total']>=240):
+                    print('  Для анализа маршрутов нужны записи хотя бы из двух завершённых минут. Данных недостаточно.')
+                if any(not g['pressure'] and not g['peer'] for g in behavior):
+                    print('  Возможен обычный пик посещаемости. Менее 10% ответов 5xx/499. Сначала используйте наблюдение.')
                 result['behavior']=behavior
                 for g in behavior:
-                    print('  BEHAVIOR:',g['route'],'score='+str(g['score']),'requests='+str(g['requests']),'peak/min='+str(g['peak']),'ips='+str(g['ips']),'UA_count='+str(g['agents']),'baseline/min='+str(g['baseline_rpm']),'signals='+', '.join(g['reasons']))
+                    print('  BEHAVIOR:',g['route'],'score='+str(g['score']),'requests='+str(g['requests']),('peak/5s=' if g['early'] else 'peak/min=')+str(g['peak']),'ips='+str(g['ips']),'UA_count='+str(g['agents']),'baseline/min='+str(g['baseline_rpm']),'signals='+', '.join(g['reasons']))
                 if behavior and not result['selected'] and not result['crawlers']:
-                    result['selected']=[behavior[0]]
-                    result['measurement']=route_sample(lines,now,behavior[0]['route'],behavior[0].get('peer'))
+                    result=select_route(result,behavior[0])
+                    if len(behavior)>1:
+                        print('Несколько PHP-маршрутов. Число запросов не показывает затраты CPU. Сверьте пути с временем обработки и журналом PHP-FPM.')
             if PROXY_IP:
                 result['selected']=proxy_candidates(lines,now)
                 result['crawlers']=[]
                 print('PROXY_CANDIDATES',d,len(result['selected']),'(operator supplied log IP; exact PHP endpoint, UA and method; no IP ban)')
             if deadline is not None and monotonic_now()>=deadline:
                 SCAN_PARTIAL=True; break
+        except RouteCapacity:
+            print('WARNING: route analysis reached the distinct key limit.')
+            SCAN_PARTIAL=True; break
+        except ScanDeadline:
+            SCAN_PARTIAL=True; break
         except (GuardError,OSError,IOError):
             if HISTORY: raise
             print('Unreadable/unsafe log:',repr(p)); continue
@@ -582,16 +756,16 @@ def inspect(domain):
             print('Запросы за 5 мин: %d | потенциально динамические: %d | ошибки 5xx: %d | 404: %d'%(result['total'],result['dynamic'],errors,result['codes'].get('404',0)))
             try: limited=len(lines)>=MAX_LINES or os.stat(p).st_size>MAX_BYTES
             except OSError: limited=True
-            if limited: print('Ограничение выборки: анализируется хвост лога, возможны неполные данные.')
+            if limited: print('Ограничение выборки: общий отчёт по хвосту лога (%d строк). Для маршрутов окно считается отдельно.'%len(lines))
             if not result['total']: print('Нет распознанных запросов в текущем окне; проверьте формат/время лога.')
             if result['selected'] or result['crawlers']:
                 print('Найдены подозрительные группы запросов; доступна проверка плана защиты.')
                 for g in result['selected']:
-                    print('  Профиль: %d запросов, %d IP из лога, %d динамических, %d ошибок 5xx, пик %d/мин'%(g['requests'],g['ips'],g['dynamic'],g['errors'],g['peak']))
+                    print('  Профиль: %d запросов, %d IP из лога, %d динамических, %d ошибок 5xx, пик %d/%s'%(g['requests'],g['ips'],g['dynamic'],g['errors'],g['peak'],'5с' if g.get('early') else 'мин'))
                 for g in result['crawlers']: print('  Краулер: %s, %d запросов, пик %d/мин'%(g['name'],g['requests'],g['peak']))
             elif signals: print('Есть признаки аномалии; безопасный автоматический профиль не найден.')
             elif result['total']: print('Признаков флуда по текущим порогам не обнаружено.')
-            signal_labels={'5XX_ERRORS':'Ошибки серверной обработки','404_SCAN_OR_BROKEN_LINKS':'Много 404: возможен сканер или битые ссылки','HIGH_REQUEST_RATE':'Высокая частота запросов','CONCENTRATED_LOG_IP':'Концентрация запросов на одном IP (возможен прокси)','HOT_ENDPOINT':'Частые запросы к одному адресу','METHOD_BURST':'Всплеск запросов по HTTP-методу','SENSITIVE_ENDPOINT_TRAFFIC':'Нагрузка на служебный/API маршрут','EMPTY_USER_AGENT':'Запросы без User-Agent','CONCENTRATED_OTHER_UA':'Концентрация запросов другого клиента/API','HIGH_UA_VARIETY':'Высокое разнообразие User-Agent'}
+            signal_labels={'MULTI_ROUTE':'Высокая суммарная нагрузка на несколько PHP-маршрутов, проверьте вручную','5XX_ERRORS':'Ошибки серверной обработки','404_SCAN_OR_BROKEN_LINKS':'Много 404: возможен сканер или битые ссылки','HIGH_REQUEST_RATE':'Высокая частота запросов','CONCENTRATED_LOG_IP':'Концентрация запросов на одном IP (возможен прокси)','HOT_ENDPOINT':'Частые запросы к одному адресу','METHOD_BURST':'Всплеск запросов по HTTP-методу','SENSITIVE_ENDPOINT_TRAFFIC':'Нагрузка на служебный/API маршрут','EMPTY_USER_AGENT':'Запросы без User-Agent','CONCENTRATED_OTHER_UA':'Концентрация запросов другого клиента/API','HIGH_UA_VARIETY':'Высокое разнообразие User-Agent'}
             for signal in signals:
                 kind,detail=signal.split(': ',1)
                 print('  ВНИМАНИЕ:',signal_labels.get(kind,kind),'|',detail)
@@ -607,7 +781,7 @@ def inspect(domain):
         if VERBOSE or HISTORY or not AUTO_SCAN:
             print('LOG %s requests=%d dynamic=%d already_rejected=%d suspicious=%d' % (p,result['total'],result['dynamic'],result['rejected'],score))
             for g in result['selected']:
-                print('  PROFILE requests=%d unique_ips=%d peak/min=%d route=%s UA=%s' % (g['requests'],g['ips'],g['peak'],g['route'],g['ua']))
+                print('  PROFILE requests=%d unique_ips=%d peak/%s=%d route=%s UA=%s' % (g['requests'],g['ips'],'5s' if g.get('early') else 'min',g['peak'],g['route'],g['ua']))
             for g in result['crawlers']:
                 print('  CRAWLER name=%s requests=%d peak/min=%d'%(g['name'],g['requests'],g['peak']))
             if result.get('top_routes'): print('  TOP_URL:',json.dumps(result['top_routes']))
@@ -626,7 +800,7 @@ def inspect(domain):
                 print('SEARCH_DNS provider=%s ip=%s requests=%d status=%s (logged address only)'%(provider,ip,n,dns_cache.get(key,'not-checked-budget')))
         if score and (d not in best or score>best[d][0]): best[d]=(score,result)
     if deadline is not None and monotonic_now()>=deadline: SCAN_PARTIAL=True
-    if SCAN_PARTIAL: print('WARNING: scan time budget reached; report is partial; no protection will be applied. Use --domain --quick or increase --scan-seconds.')
+    if SCAN_PARTIAL: print('WARNING: scan time or capacity limit reached; report is partial; no protection will be applied. Use --domain --quick or increase --scan-seconds.')
     if AUTO_SCAN and not HISTORY:
         print('\n=== ИТОГ ===')
         print('Проверено доменов: %d | с признаками аномалий: %d | с текущими кандидатами защиты: %d | с недавними признаками: %d'%(checked,warnings,len(best),older_hits))
@@ -906,6 +1080,10 @@ def fastpanel_config_files(domain,profiles,targets,crawlers):
     tag='sg_'+hashlib.sha256(domain.encode('ascii')).hexdigest()[:16]
     files=config_files(domain,profiles,[('unused',targets[0][1])],crawlers)
     global_path,body=files[0]
+    if is_behavior(profiles):
+        # The route map already binds both host and effective server. Its key
+        # can be binary, so never feed it through the literal 'flood' map.
+        return [(global_path,body+('\n'.join(rate_snippet(tag,True))+'\n').encode('ascii'))]
     old='limit_req_zone $'+tag+'_key '
     scope_map='\n'.join(['map "$server_name:$host:$'+tag+'_key" $'+tag+'_scoped {','    default "";',
                        '    "'+domain+':'+domain+':flood" flood;',
@@ -988,27 +1166,40 @@ def shared_rate_plan(dump,domain):
     if RATE_DIRECTIVE.search(dump) and not seen: fail('Unrecognized existing rate configuration')
     return [] if inventory else [(path,body)]
 
+def route_scope(profile):
+    if profile.get('peer'): return 'single-source'
+    if profile.get('peers'): return 'shared-sources'
+    return 'shared-route' if profile.get('shared_route') else 'per-address'
+
 def behavior_config_files(domain,profiles,targets,crawlers):
     if (len(profiles)!=1 or profiles[0].get('kind')!='route' or POLICY!='rate'
             or BACKEND!='nginx' or crawlers or PROXY_IP or ALLOW or not valid_domain(domain)):
         fail('Route-wide candidate requires one exact route, Nginx rate, no mixed profiles or allowlist')
     route=profiles[0]['route']; peer=profiles[0].get('peer')
     if not ROUTE.match(route) or protected_path(route): fail('Unsafe route')
-    if peer:
-        parsed=ip_bytes(peer)
-        if not parsed or socket.inet_ntop(parsed[0],parsed[1])!=peer: fail('Invalid logged source selector')
+    peers=profiles[0].get('peers')
+    if peers is not None and (peer or not 2<=len(peers)<=128 or len(set(peers))!=len(peers)):
+        fail('Invalid repeated source group')
+    if (peer or peers) and profiles[0].get('shared_route'): fail('Cannot widen a source-specific rule')
+    bucket='$binary_remote_addr' if route_scope(profiles[0])=='per-address' else 'flood'
+    addresses=peers or ([peer] if peer else [])
+    for addr in addresses:
+        parsed=ip_bytes(addr)
+        if not parsed or socket.inet_ntop(parsed[0],parsed[1])!=addr: fail('Invalid logged source selector')
     tag='sg_'+hashlib.sha256(domain.encode('ascii')).hexdigest()[:16]
     host=domain.replace('.','[.]')
     rows=['# Managed by Server Guard '+VERSION,
           'map $request_uri $'+tag+'_query_safe {','    default 1;',
           '    "~*'+BEHAVIOR_QUERY_PATTERN+'" 0;','    "~[?].*%" 0;','}']
-    if peer:
-        rows+=['geo $remote_addr $'+tag+'_peer {','    default 0;','    '+peer+' 1;','}']
+    if addresses:
+        rows+=['geo $remote_addr $'+tag+'_peer {','    default 0;']
+        rows.extend('    '+addr+' 1;' for addr in addresses)
+        rows.append('}')
     else:
         rows+=['map $host $'+tag+'_peer {','    default 1;','}']
     rows+=['map "$server_name:$host:$'+tag+'_peer:$'+tag+'_query_safe:$request_method:$request_uri" $'+tag+'_key {',
           '    default "";',
-          '    "~^(?:www[.])?'+host+':(?:www[.])?'+host+':1:1:(?:GET|HEAD):'+route.replace('.','[.]')+'(?:[?].*)?$" flood;',
+          '    "~^(?:www[.])?'+host+':(?:www[.])?'+host+':1:1:(?:GET|HEAD):'+route.replace('.','[.]')+'(?:[?].*)?$" '+bucket+';',
           '}','limit_req_zone $'+tag+'_key zone='+tag+'_zone:1m rate='+str(RATE)+'r/s;']
     files=[(os.path.join(GLOBAL,'server-guard-'+tag[3:]+'.conf'),('\n'.join(rows)+'\n').encode('ascii'))]
     files.extend((p,('\n'.join(rate_snippet(tag))+'\n').encode('ascii')) for p in sorted(set(x[0] for x in targets)))
@@ -1063,6 +1254,51 @@ def http_probe(domain, listener, ua, route):
     url=('https' if port==443 else 'http')+'://'+domain+route
     rc,out,_=command(['curl','-q','--noproxy','*','-ksS','--connect-timeout','4','--max-time','12','-o','/dev/null','-w','%{http_code} %{time_total}','--resolve','%s:%d:%s'%(domain,port,address),'-A',ua,url],15)
     return out.strip() if not rc and re.match(r'^\d{3} [0-9.]+$',out.strip()) else '000 timeout/error'
+
+def available_cpus():
+    try: cpus=float(len(os.sched_getaffinity(0)))
+    except (AttributeError,OSError):
+        try: cpus=float(os.sysconf('SC_NPROCESSORS_ONLN'))
+        except (AttributeError,OSError,ValueError): return None
+    if cpus<=0: return None
+    # Common cgroup v2 and v1 layouts. Check visible parent limits as well.
+    groups=[('/sys/fs/cgroup',True),('/sys/fs/cgroup/cpu',False),('/sys/fs/cgroup/cpu,cpuacct',False)]
+    try:
+        with open('/proc/self/cgroup') as f:
+            entries=[entry.strip().split(':',2) for entry in f]
+    except (OSError,IOError): entries=[]
+    for root,v2 in groups:
+        paths=set([root])
+        for entry in entries:
+            if len(entry)!=3: continue
+            if v2 and entry[1]: continue
+            if not v2 and 'cpu' not in entry[1].split(','): continue
+            parts=entry[2].strip('/').split('/')
+            if '..' in parts: continue
+            path=root
+            for part in parts[:64]:
+                if part:
+                    path=os.path.join(path,part)
+                    paths.add(path)
+        for path in paths:
+            try:
+                if v2:
+                    with open(path+'/cpu.max') as f: quota,period=f.read(128).split()
+                else:
+                    with open(path+'/cpu.cfs_quota_us') as f: quota=f.read(128)
+                    with open(path+'/cpu.cfs_period_us') as f: period=f.read(128)
+                if int(quota)>0 and int(period)>0: cpus=min(cpus,float(quota)/int(period))
+            except (OSError,IOError,ValueError,OverflowError): pass
+    return cpus
+
+def load_report():
+    try: la=os.getloadavg()[0]
+    except (AttributeError,OSError): return
+    cpus=available_cpus()
+    if not cpus: return
+    print('LOAD_1M=%.2f CPU_CAPACITY=%.3g LOAD_PER_CPU=%.2f'%(la,cpus,la/cpus))
+    if la>=cpus:
+        print('Высокая системная нагрузка относительно доступных CPU. Проверьте очередь задач и ожидание I/O. Причина может быть вне сайта.')
 
 def cpu():
     def counters():
@@ -1230,7 +1466,7 @@ def rollback(domain):
             rollback_files(files); backend_test(backend)
         except Exception:
             for p,body in existing:
-                if not os.path.lexists(p): atomic_new(p,body)
+                if not os.path.lexists(p): atomic_new(p,body,0o600 if data.get('route_scope')=='shared-sources' else 0o644)
             RUN_RESULT='Откат требует ручной проверки, журнал сохранён.'
             raise
         try: backend_reload(backend)
@@ -1300,7 +1536,8 @@ def show_managed(profiles):
     for i,(name,data,_) in enumerate(profiles,1):
         expires=data.get('expires_at',0)
         expiry=time.strftime('%Y-%m-%d %H:%M:%S UTC',time.gmtime(expires)) if isinstance(expires,(int,float)) and 0<expires<4102444800 else 'persistent/unspecified'
-        print('%d) %s backend=%s mode=%s expires=%s files=%d'%(i,name,data.get('backend','nginx'),data.get('mode','legacy'),expiry,len(data['files'])))
+        print('%d) %s backend=%s mode=%s expires=%s files=%d'%(i,name,data.get('backend','nginx'),data.get('mode','legacy'),expiry,len(data['files'])),
+              'scope='+data['route_scope'] if 'route_scope' in data else '')
 
 def tty_choice(prompt):
     try:
@@ -1438,7 +1675,12 @@ def measurement_report(domain=''):
     if not valid_domain(name) or not ROUTE.match(route) or protected_path(route): fail('Invalid measurement manifest')
     if now//60*60-300<meta['recorded_at']+60:
         print('Недостаточно времени для отдельного пятиминутного окна после применения. Повторите вручную позднее.'); return
-    fresh=route_sample(sample_file(meta['log']),now,route,meta.get('peer'))
+    deadline=monotonic_now()+SCAN_SECONDS
+    def measure(stream,depth):
+        return route_sample(stream,now,route,meta.get('peer'),deadline,meta.get('peers'),depth)
+    try: fresh=live_sample(meta['log'],now,deadline,measure)[1]
+    except ScanDeadline:
+        print('Недостаточно времени для полного сравнения.'); return
     prior=meta['before']
     print('=== СРАВНЕНИЕ HTTP '+name+' '+route+' ===')
     for label,window in (('BEFORE',prior),('AFTER',fresh)):
@@ -1548,8 +1790,19 @@ def interactive_menu(domain,candidates,proxy_allowed,action=None):
     index=0 if len(available)==1 else choose_number('Номер сайта (Enter = отмена): ',len(available))
     if index is None: return None
     selected=available[index][1]
+    if is_behavior(selected['selected']) and len(selected.get('behavior',[]))>1:
+        routes=selected['behavior']
+        for i,g in enumerate(routes,1):
+            print('%d) %s | %d запросов | %s'%(i,g['route'],g['requests'],'15 с, только наблюдение' if g['early'] else 'завершённые минуты'))
+        index=choose_number('Номер маршрута (Enter = отмена): ',len(routes))
+        if index is None: return None
+        selected=select_route(selected,routes[index])
     if is_behavior(selected['selected']) and not OBSERVE:
-        print('Новый профиль: точный PHP-маршрут; обычные совпавшие посетители тоже могут быть ограничены.')
+        if selected['selected'][0].get('early'):
+            print('Ранний сигнал. До двух завершённых минут доступно только наблюдение.')
+            OBSERVE=True
+            return selected
+        print('Точный PHP-маршрут. Лимит по IP. За NAT или прокси несколько посетителей могут разделять один лимит.')
         print('1) Наблюдение (рекомендуется), 2) Активное ограничение, 0) Отмена')
         choice=tty_choice('Режим [0/1/2]: ')
         if choice not in ('1','2'): return None
@@ -1610,7 +1863,10 @@ def show_plan(result,crawlers,plan):
     print('Source log:',result.get('log','none; explicitly requested crawler policy'))
     matched,total,matched_dynamic,dynamic=estimate(result,crawlers)
     if is_behavior(result['selected']):
-        print('ESTIMATE exact route sample (complete minute buckets):',result['selected'][0]['requests'],'eligible requests; no cross-window percentage')
+        g=result['selected'][0]
+        print('ESTIMATE exact route sample', '15s' if g['early'] else 'completed minutes',g['requests'],'eligible requests')
+        if g['early']:
+            print('Ранний сигнал за 15 секунд. Нет исходного пятиминутного замера. Сначала используйте наблюдение.')
     else:
         if total: print('ESTIMATE sampled requests matching proposed protection: %d/%d (%.1f%%)'%(matched,total,100.0*matched/total))
         else: print('ESTIMATE no traffic sample available')
@@ -1625,18 +1881,34 @@ def show_plan(result,crawlers,plan):
         print('Origin probes:',', '.join('%s:%d'%listener for _,listener in targets))
     print('State file:',manifest(result['domain']))
     print('Actions after approval: verify configuration again, create managed files, test and reload '+BACKEND+', probe responses, compare CPU, rollback on failed checks.')
-    print('POLICY:',POLICY,'shared matched-profile rate='+str(RATE)+'r/s' if POLICY=='rate' else 'HTTP 403','allowlist='+','.join(ALLOW),'ttl='+str(TTL)+'s')
+    scope_name=route_scope(result['selected'][0]) if is_behavior(result['selected']) else 'shared matched-profile'
+    print('POLICY:',POLICY,scope_name+' rate='+str(RATE)+'r/s' if POLICY=='rate' else 'HTTP 403','allowlist='+','.join(ALLOW),'ttl='+str(TTL)+'s')
     if TTL: print('Expiry: timer checked before apply; with --external-expiry operator must run --monitor --expire or --expire-only. Rules remain until cleanup succeeds.')
-    print('Scope: one vhost; '+('one exact route, all matching visitors' if is_behavior(result['selected']) else 'browser signatures and selected crawlers')+'. Rollback: --rollback '+result['domain'])
+    print('Scope: one vhost, '+('one exact route, '+scope_name if is_behavior(result['selected']) else 'browser signatures and selected crawlers')+'. Rollback: --rollback '+result['domain'])
     if not PROXY_IP:
         for g in result['selected']: print('  MATCH',g.get('route','/'),'requests='+str(g.get('requests',0)),'UA='+g['ua'])
     if is_behavior(result['selected']):
         g=result['selected'][0]
-        print('EXACT ROUTE: GET/HEAD; '+('logged address '+g['peer']+' only (may be proxy or NAT)' if g.get('peer') else 'all visitors regardless of IP/UA')+'. No firewall or IP ban.')
+        if g.get('peers'):
+            print('Общий лимит GET/HEAD только для перечисленных IP (%d). Остальные адреса не ограничены.'%len(g['peers']))
+            print('Адреса из лога, проверьте соответствие $remote_addr и наличие NAT или прокси:',', '.join(g['peers']))
+            print('На каждом IP не менее %d запросов/с в среднем в каждом из трёх интервалов по 5 с. Это могут быть обычные посетители.'%MIN_SOURCE_RPS)
+        else:
+            print('EXACT ROUTE: GET/HEAD; '+('logged address '+g['peer']+' only (may be proxy or NAT)' if g.get('peer') else 'all visitors regardless of IP/UA')+'. No firewall or IP ban.')
         print('Evidence:',', '.join(g['reasons']),'score='+str(g['score']))
         print('Earlier sampled p90 requests/min:',g['baseline_rpm'],'sampled minutes:',g['baseline_minutes'])
         print('Earlier traffic is not a trusted normal baseline. Suggested rate is not verified capacity.')
-        print('Risk: legitimate matching traffic shares the same bucket. A logged address may not equal nginx remote_addr; observe first.')
+        print('Route share of busiest address: %.1f%%. Confirm that logged IP equals nginx remote_addr.'%
+              (100.0*g['top_count']/g['route_requests']))
+        if scope_name=='per-address':
+            print('Отдельный лимит для каждого IP. Суммарная нагрузка не ограничивается. Общий NAT или прокси делит лимит.')
+            if not g['early'] and g['peer_peak']<=60*RATE:
+                print('Пиковая минута одного адреса (%d) укладывается в %d запросов/мин. Ровный поток может пройти целиком.'%(g['peer_peak'],60*RATE))
+                print('Для проверки повторяющихся адресов используйте --dry-run --shared-sources с --domain и --rate.')
+        elif scope_name=='shared-route':
+            print('ВНИМАНИЕ: общий лимит на весь маршрут. Даже редкие запросы с других IP могут получить 429.')
+        if not g['pressure']:
+            print('Мало 5xx/499. Возможен обычный пик посещаемости. Рекомендуется --observe.')
         if g.get('peer'): print('Source selector is not a verified end user or ban target; shared NAT/proxy users may match.')
         print('Known sensitive query parameters are excluded.')
     if PROXY_IP:
@@ -1680,8 +1952,9 @@ def apply(domain,profiles,crawlers,expected=None,evidence=None):
     path=manifest(domain)
     RUN_RESULT='Применение начато; при ошибке проверьте журнал и конфигурацию.'
     record={'domain':domain,'phase':'pending','expires_at':int(time.time())+TTL if TTL else 0,'backend':BACKEND,'mode':'observe' if OBSERVE else POLICY,'files':[(p,decode(body)) for p,body in files]}
+    if is_behavior(profiles): record['route_scope']=route_scope(profiles[0])
     if evidence and is_behavior(profiles) and evidence.get('measurement') and evidence.get('log'):
-        record['measurement']={'route':profiles[0]['route'],'peer':profiles[0].get('peer'),'log':evidence['log'],
+        record['measurement']={'route':profiles[0]['route'],'peer':profiles[0].get('peer'),'peers':profiles[0].get('peers'),'log':evidence['log'],
                                'before':evidence['measurement'],'recorded_at':int(time.time())}
     if fastpanel:
         shared_path,shared_body=shared_settings(record['mode'])
@@ -1694,7 +1967,9 @@ def apply(domain,profiles,crawlers,expected=None,evidence=None):
             journal_created=True
         for p,body in files:
             with defer_interrupt():
-                atomic_new(p,body); created.append((p,body))
+                if record.get('route_scope')=='shared-sources': atomic_new(p,body,0o600)
+                else: atomic_new(p,body)
+                created.append((p,body))
         if BACKEND=='apache':
             _,_,docs=apache_snapshot(); loaded=set(p for p,_ in docs)
         else:
@@ -1868,6 +2143,7 @@ def main():
     parser=argparse.ArgumentParser(description='Server Guard '+VERSION+' — bounded local HTTP flood mitigation')
     parser.add_argument('--version',action='version',version=VERSION)
     parser.add_argument('--domain',help='Limit inspection to one exact vhost')
+    parser.add_argument('--route',help='Select one exact PHP path among current behavioral candidates for --domain')
     mode=parser.add_mutually_exclusive_group(); mode.add_argument('--apply',action='store_true',help='Preview and ask before applying'); mode.add_argument('--dry-run',action='store_true',help='Report and preview only, never ask or apply'); mode.add_argument('--rollback',metavar='DOMAIN',help='Remove only managed rules for domain')
     parser.add_argument('--yes',action='store_true',help='Explicitly approve without a terminal; requires --apply')
     parser.add_argument('--block-crawlers',action='store_true',help='Also block selected named crawlers; requires --domain and --apply')
@@ -1880,7 +2156,10 @@ def main():
     parser.add_argument('--cloudflare-check',action='store_true',help='Compare configured real_ip trust entries with official Cloudflare ranges (read-only HTTPS)')
     parser.add_argument('--backend',choices=['auto','nginx','apache'],default='auto')
     parser.add_argument('--policy',choices=['rate','block'],help='Default: rate for nginx, block for Apache')
-    parser.add_argument('--rate',type=int,help='Shared matched-profile requests per second (1-100)')
+    parser.add_argument('--rate',type=int,help='Requests/s (1-100) per matching address for behavioral routes, shared for signatures')
+    buckets=parser.add_mutually_exclusive_group()
+    buckets.add_argument('--shared-sources',action='store_true',help='One rate for 2-128 reviewed repeat addresses on an exact route')
+    buckets.add_argument('--shared-route',action='store_true',help='Opt in to one aggregate bucket on a distributed exact route, requires domain and rate')
     parser.add_argument('--allow',action='append',default=[],help='Explicit IP/CIDR exemption (repeatable)')
     parser.add_argument('--verify-search',action='store_true',help='Bounded reverse and forward DNS checks for logged Google/Yandex claims')
     parser.add_argument('--include',help='Exact absolute existing unique server-level wildcard include')
@@ -1903,6 +2182,16 @@ def main():
     interactive=not any((args.apply,args.dry_run,args.rollback,args.monitor,args.expire_only,args.list,args.since,args.until))
     PROXY_IP=args.proxy_ip; QUICK=args.quick or bool(PROXY_IP) or ((interactive or args.dry_run) and not args.deep_scan); SCAN_SECONDS=args.scan_seconds; SCAN_PARTIAL=False
     if not 5<=SCAN_SECONDS<=120: parser.error('--scan-seconds must be 5..120')
+    aggregate=args.shared_route or args.shared_sources
+    if args.route is not None and (not (args.apply or args.dry_run) or not args.domain
+            or not ROUTE.match(args.route) or protected_path(args.route) or args.yes
+            or PROXY_IP or args.allow or args.php_only or args.block_crawlers
+            or args.backend=='apache' or args.policy=='block' or args.since or args.until):
+        parser.error('--route requires an exact public PHP path, --domain and --dry-run or --apply, Nginx rate only, no automatic approval')
+    if aggregate and (not (args.apply or args.dry_run) or not args.domain or args.rate is None
+            or args.yes or PROXY_IP or args.allow or args.php_only or args.block_crawlers
+            or args.backend=='apache' or args.policy=='block' or args.since or args.until):
+        parser.error('Shared route modes require --apply or --dry-run, --domain and --rate, no --yes, proxy or allowlist')
     if PROXY_IP:
         parsed=ip_bytes(PROXY_IP)
         if (not parsed or parsed[0]!=socket.AF_INET or socket.inet_ntop(socket.AF_INET,parsed[1])!=PROXY_IP
@@ -1978,7 +2267,7 @@ def main():
     if args.rate is not None and POLICY!='rate': parser.error('--rate is only supported by Nginx')
     print('BACKEND',BACKEND,'POLICY',POLICY)
     print_platform()
-    candidates=inspect(domain)
+    candidates=inspect(domain,group_sources=True) if args.shared_sources else inspect(domain)
     scan_completed=monotonic_now()
     if interactive and os.geteuid()==0 and not report_only:
         cpu()
@@ -1987,32 +2276,53 @@ def main():
         if PROXY_IP: scan_completed=monotonic_now()
     else:
         if SCAN_PARTIAL:
-            RUN_RESULT='Неполная выборка: изменения не внесены.'; return
+            RUN_RESULT='Неполная выборка: изменения не внесены.'; return 4
         result=None
     if result is None and not candidates and not args.block_crawlers:
         if not PROXY_IP: print('If a known reverse proxy hides client addresses, use --dry-run --domain DOMAIN --proxy-ip LOG_IP; do not ban the shared proxy.')
         RUN_RESULT='Новых правил нет: подходящие текущие кандидаты не обнаружены.'
         print('Нет подходящего текущего профиля защиты. Изменения не внесены.'); cpu()
         if AUTO_SCAN: print('При повторении нагрузки запустите --monitor --interval 30 (только наблюдение) или повторите анализ.')
-        return
+        return 3 if args.apply or aggregate or args.route else 0
     if result is None and len(candidates)>1:
         print('Кандидаты защиты (выберите один домен; планы не объединяются автоматически):')
         for i,(_,candidate) in enumerate(candidates,1): print('%d) %s — %d совпавших запросов'%(i,candidate['domain'],candidates[i-1][0]))
         if report_only or os.geteuid()!=0 or args.yes:
             print('Для плана конкретного сайта используйте --domain DOMAIN; при нескольких кандидатах автоматического выбора нет.')
-            return
+            return 3 if args.apply else 0
         choice=tty_choice('Номер домена (Enter = отмена): ')
-        if not choice.isdigit() or len(choice)>9 or not 1<=int(choice)<=len(candidates): print('Отменено.'); return
+        if not choice.isdigit() or len(choice)>9 or not 1<=int(choice)<=len(candidates): print('Отменено.'); return 6
         result=candidates[int(choice)-1][1]
     elif result is None: result=candidates[0][1] if candidates else {'domain':domain,'selected':[],'crawlers':[]}
+    if args.route:
+        choices=[g for g in result.get('behavior',[]) if g['route']==args.route]
+        if len(choices)!=1 or not is_behavior(result['selected']) or result['crawlers']:
+            print('Маршрут отсутствует в текущем списке доступных профилей. Изменения не внесены.')
+            return 3
+        result=select_route(result,choices[0])
+    elif not interactive and is_behavior(result['selected']) and len(result.get('behavior',[]))>1:
+        print('Уточните один путь из списка BEHAVIOR с помощью --domain и --route. Изменения не внесены.')
+        return 3
     crawlers=KNOWN_CRAWLERS if args.block_crawlers else [g['name'] for g in result['crawlers']]
+    if args.shared_sources and (not is_behavior(result['selected']) or not result['selected'][0].get('peers')):
+        fail('--shared-sources needs 2..128 addresses with at least 30 requests in each of 3 distinct 5s intervals. No fallback to a broader rule')
+    if args.shared_route:
+        if is_behavior(result['selected']) and result['selected'][0].get('early'):
+            fail('Early sample cannot authorize --shared-route. Review a longer sample')
+        if not is_behavior(result['selected']) or result['selected'][0].get('peer'):
+            fail('--shared-route requires a distributed exact route. Cannot widen another profile')
+        result['selected'][0]['shared_route']=True
     if args.rate is None: RATE=adaptive_rate(result)
     if is_behavior(result['selected']):
         if args.yes: fail('Route-wide policy cannot be auto-approved; use interactive confirmation')
+        if result['selected'][0].get('early') and not report_only and not OBSERVE:
+            print('Ранний сигнал. На коротком окне разрешено только наблюдение. Используйте --apply --observe.')
+            RUN_RESULT='Нужно дождаться более длинной выборки для ограничения.'
+            return 5
         if not report_only and not OBSERVE and args.rate is None:
-            value=tty_choice('Общий лимит маршрута 1-100 запросов/сек (предложение %d; Enter = отмена): '%RATE)
+            value=tty_choice('Лимит маршрута на IP 1-100 запросов/сек (предложение %d; Enter = отмена): '%RATE)
             if not value.isdigit() or len(value)>3 or not 1<=int(value)<=100:
-                print('Отменено.'); return
+                print('Отменено.'); return 6
             RATE=int(value)
     if interactive and PROXY_IP and not OBSERVE and args.rate is None:
         print('Лимит общий для совпавших запросов, не для каждого посетителя. Возможны ложные срабатывания.')
@@ -2025,21 +2335,27 @@ def main():
     except (GuardError,OSError,IOError) as e:
         show_plan(result,crawlers,None)
         RUN_RESULT='Защита не применена: безопасная интеграция не подтверждена.'
-        print('Cannot apply safely:',e,'No changes.'); integration_hint(); return
+        print('Cannot apply safely:',e,'No changes.'); integration_hint(); return 5
     show_plan(result,crawlers,plan)
     if report_only or os.geteuid()!=0:
         print('PLAN ONLY; no changes.' if report_only else 'Root required to apply; no changes.'); return
     if AUTO_SCAN and not OBSERVE and POLICY=='rate': print('Будет ограничена частота только совпавших профилей; возможны ложные срабатывания. Для проверки без отклонения запросов используйте --apply --observe.')
-    if not args.yes and not confirm(): RUN_RESULT='Защита не применена: подтверждение не получено.'; print('DECLINED; no configuration changed.'); return
+    if aggregate and not OBSERVE:
+        if tty_choice('Для подтверждения общего лимита введите домен '+domain+': ')!=domain:
+            print('DECLINED; no configuration changed.'); return 6
+    if not args.yes and not confirm():
+        RUN_RESULT='Защита не применена: подтверждение не получено.'
+        print('DECLINED; no configuration changed.')
+        return 6
     if monotonic_now()-scan_completed>120:
         RUN_RESULT='Анализ устарел; запустите повторно. Изменения не внесены.'
-        print(RUN_RESULT); return
+        print(RUN_RESULT); return 6
     lock=state_setup()
     try: apply(result['domain'],result['selected'],crawlers,expected=plan,evidence=result)
     finally: os.close(lock)
 if __name__=='__main__':
     for sig in (signal.SIGHUP,signal.SIGTERM): signal.signal(sig,interrupted)
-    try: main()
+    try: sys.exit(main() or 0)
     except KeyboardInterrupt:
         print('\nОперация прервана.',file=sys.stderr); sys.exit(130)
     except (GuardError,OSError,IOError) as e:
