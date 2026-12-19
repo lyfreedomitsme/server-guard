@@ -1,4 +1,5 @@
-0.11.0-rc1: regression tests added; execution results must be verified in GitHub Actions for the release-candidate commit. Prior results below are historical and do not certify this version.
+0.11.0-rc2: added multi-domain shared settings tests and AlmaLinux 8 matrix; verify this commit in GitHub Actions before release.
+0.11.0-rc1: existing CI matrix completed successfully: https://github.com/lyfreedomitsme/server-guard/actions/runs/50485573787
 
 Server Guard v0.8.0 beta — verified regression results
 2026-12-15 UTC

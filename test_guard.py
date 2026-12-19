@@ -67,8 +67,37 @@ class Tests(unittest.TestCase):
             self.assertTrue(files[0][0].startswith('/etc/nginx/conf.d/server-guard-'))
             self.assertIn(b'$server_name:$host:$remote_addr:$request_method:$uri:$http_user_agent',files[0][1])
             self.assertNotIn(b'limit_req_zone $binary_remote_addr',files[0][1])
-            self.assertIn(b'limit_req_status 429;',files[0][1])
+            self.assertNotIn(b'limit_req_status 429;',files[0][1])
+            self.assertIn(b'limit_req_status 429;',scope['shared_settings']('rate')[1])
         with self.assertRaises(scope['GuardError']): scope['fastpanel_targets'](dump.replace('www.example.test','other.test'),'example.test')
+    def test_shared_rate_ownership_mode_and_rollback(self):
+        if os.geteuid()!=0: self.skipTest('root-owned manifest test')
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            state=pathlib.Path(td)/'state'; state.mkdir()
+            globaldir=pathlib.Path(td)/'conf.d'; globaldir.mkdir()
+            with patch.dict(scope,{'STATE':str(state),'GLOBAL':str(globaldir),'trusted_dir':lambda p:None,'backend_reload':lambda backend:None,'POLICY':'rate','OBSERVE':False,'PROXY_IP':'192.0.2.10','AUTO_SCAN':True}):
+                settings=scope['shared_settings']('rate')
+                self.assertEqual(scope['shared_rate_plan']('','example.test'),[settings])
+                pathlib.Path(settings[0]).write_bytes(settings[1])
+                def install(domain):
+                    targets=[('/etc/nginx/fastpanel2-sites/u/'+domain+'.conf',('127.0.0.1',80))]
+                    entries=scope['fastpanel_config_files'](domain,[{'ua':UA,'route':'/index.php','proxy':'192.0.2.10'}],targets,[])
+                    for p,b in entries: pathlib.Path(p).write_bytes(b)
+                    record={'domain':domain,'backend':'nginx','mode':'rate','files':[(p,b.decode()) for p,b in entries],'shared':[settings[0],settings[1].decode()]}
+                    manifest=state/(domain+'.json'); manifest.write_text(json.dumps(record)); manifest.chmod(0o600)
+                    return entries[0][0]
+                first=install('example.test')
+                dump=''.join('# configuration file '+str(p)+':\n'+p.read_text()+'\n' for p in sorted(globaldir.glob('*.conf')))
+                self.assertEqual(scope['shared_rate_plan'](dump,'second.test'),[])
+                with patch.dict(scope,{'OBSERVE':True}):
+                    with self.assertRaisesRegex(scope['GuardError'],'another mode'): scope['shared_rate_plan'](dump,'second.test')
+                with self.assertRaisesRegex(scope['GuardError'],'unmanaged'): scope['shared_rate_plan'](dump+'# configuration file /etc/nginx/foreign.conf:\nlimit_req zone=other;\n','second.test')
+                second=install('second.test')
+                scope['rollback']('example.test')
+                self.assertFalse(os.path.exists(first)); self.assertTrue(os.path.exists(second)); self.assertTrue(os.path.exists(settings[0]))
+                scope['rollback']('second.test')
+                self.assertFalse(os.path.exists(second)); self.assertFalse(os.path.exists(settings[0]))
     def test_proxy_rate_nginx_isolation_and_observe(self):
         if not pathlib.Path('/usr/sbin/nginx').exists(): self.skipTest('nginx missing')
         for observe in (False,True):
@@ -77,10 +106,12 @@ class Tests(unittest.TestCase):
                 for name in ('index.php','help.php','other.php','image.jpg'): (p/'www'/name).write_text('ok')
                 sock=socket.socket(); sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]; sock.close()
                 with patch.dict(scope,{'PROXY_IP':'127.0.0.1','AUTO_SCAN':True,'POLICY':'rate','RATE':1,'OBSERVE':observe}):
-                    files=scope['proxy_config_files']('example.test',[{'ua':UA,'route':'/index.php','proxy':'127.0.0.1'}],[],True)
-                (p/'map.conf').write_bytes(files[0][1])
+                    files=scope['proxy_config_files']('example.test',[{'ua':UA,'route':'/index.php','proxy':'127.0.0.1'}],[],True,True)
+                    second=scope['proxy_config_files']('second.test',[{'ua':UA,'route':'/index.php','proxy':'127.0.0.1'}],[],True,True)
+                    settings=scope['shared_settings']('observe' if observe else 'rate')
+                (p/'map.conf').write_bytes(files[0][1]+second[0][1]+settings[1])
                 loc=' location / { root '+td+'/www; } '
-                (p/'nginx.conf').write_text('pid '+td+'/nginx.pid; error_log '+td+'/error.log; events {} http { access_log off; include '+td+'/map.conf; server { listen 127.0.0.1:'+str(port)+'; server_name example.test; '+loc+' } server { listen 127.0.0.1:'+str(port)+'; server_name other.test; '+loc+' } }')
+                (p/'nginx.conf').write_text('pid '+td+'/nginx.pid; error_log '+td+'/error.log; events {} http { access_log off; include '+td+'/map.conf; server { listen 127.0.0.1:'+str(port)+'; server_name example.test; '+loc+' } server { listen 127.0.0.1:'+str(port)+'; server_name second.test; '+loc+' } server { listen 127.0.0.1:'+str(port)+'; server_name other.test; '+loc+' } }')
                 args=['/usr/sbin/nginx','-p',td+'/', '-c',str(p/'nginx.conf')]
                 subprocess.check_call(args+['-t']); proc=subprocess.Popen(args+['-g','daemon off; master_process off;'])
                 try:
@@ -91,6 +122,10 @@ class Tests(unittest.TestCase):
                     self.assertIn('200',codes)
                     if observe: self.assertEqual(set(codes),{'200'})
                     else: self.assertIn('429',codes)
+                    self.assertEqual(req('second.test',UA,'/index.php'),'200')
+                    second_codes=[req('second.test',UA,'/index.php') for _ in range(10)]
+                    if observe: self.assertEqual(set(second_codes),{'200'})
+                    else: self.assertIn('429',second_codes)
                     self.assertEqual(req('other.test',UA,'/index.php'),'200')
                     self.assertEqual(req('example.test',UA,'/other.php'),'200')
                     self.assertEqual(req('example.test',UA,'/image.jpg'),'200')

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Server Guard 0.11.0-rc1 — Linux / Bash 4.2+ / Python 2.7 or 3
+# Server Guard 0.11.0-rc2 — Linux / Bash 4.2+ / Python 2.7 or 3
 set -o pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C PYTHONIOENCODING=utf-8
 if command -v python3 >/dev/null 2>&1; then PY=python3
@@ -11,7 +11,7 @@ exec "$PY" - "$@" <<'PY'
 from __future__ import print_function
 import argparse, calendar, collections, datetime, errno, fcntl, glob, hashlib
 import json, os, re, stat, subprocess, sys, tempfile, time, socket, fnmatch
-VERSION = '0.11.0-rc1'
+VERSION = '0.11.0-rc2'
 BACKEND = 'nginx'
 POLICY = 'block'
 RATE = 5
@@ -283,7 +283,7 @@ def discover_logs(domain, now):
             if PROXY_IP and rank==0: continue
             try:
                 st=os.stat(p)
-                if not stat.S_ISREG(st.st_mode) or st.st_mtime<now-(LOOKBACK if AUTO_SCAN else WINDOW)-60: continue
+                if not stat.S_ISREG(st.st_mode) or st.st_mtime<now-(LOOKBACK if AUTO_SCAN and not QUICK else WINDOW)-60: continue
                 name=d.lower()
                 item=(rank,st.st_mtime,p)
                 if name not in found or item>found[name]: found[name]=item
@@ -538,12 +538,14 @@ def fastpanel_targets(dump,domain):
     if len(set(l for _,l in targets))!=len(targets): fail('Ambiguous FastPanel listeners')
     return targets
 
-def rate_snippet(tag):
-    rows=['# Managed by Server Guard '+VERSION,'limit_req zone='+tag+'_zone burst='+str(max(2,RATE*2))+' nodelay;','limit_req_status 429;']
-    if OBSERVE: rows.append('limit_req_dry_run on;')
+def rate_snippet(tag,shared=False):
+    rows=['# Managed by Server Guard '+VERSION,'limit_req zone='+tag+'_zone burst='+str(max(2,RATE*2))+' nodelay;']
+    if not shared:
+        rows.append('limit_req_status 429;')
+        if OBSERVE: rows.append('limit_req_dry_run on;')
     return rows
 
-def proxy_config_files(domain,profiles,targets,http_scope=False):
+def proxy_config_files(domain,profiles,targets,http_scope=False,shared=False):
     if not PROXY_IP or not profiles or POLICY!='rate' or ALLOW: fail('Proxy profile requires explicit IP, rate policy and exact routes')
     tag='sg_'+hashlib.sha256(domain.encode('ascii')).hexdigest()[:16]
     path=os.path.join(GLOBAL,'server-guard-'+tag[3:]+'.conf')
@@ -562,7 +564,7 @@ def proxy_config_files(domain,profiles,targets,http_scope=False):
         seen.add((ua,route))
         rows.append('    "~^(?:www[.])?'+host+':(?:www[.])?'+host+':'+peer+':(?:GET|HEAD):'+route.replace('.','[.]')+':'+safe_regex(ua)+'$" flood;')
     rows+=['}','limit_req_zone $'+tag+'_key zone='+tag+'_zone:1m rate='+str(RATE)+'r/s;']
-    snippet=rate_snippet(tag)
+    snippet=rate_snippet(tag,shared)
     if http_scope: rows+=snippet
     files=[(path,('\n'.join(rows)+'\n').encode('ascii'))]
     if not http_scope: files.extend((p,('\n'.join(snippet)+'\n').encode('ascii')) for p,_ in targets)
@@ -570,7 +572,7 @@ def proxy_config_files(domain,profiles,targets,http_scope=False):
 
 def fastpanel_config_files(domain,profiles,targets,crawlers):
     if POLICY!='rate': fail('FastPanel no-overwrite adapter supports rate policy only')
-    if PROXY_IP: return proxy_config_files(domain,profiles,targets,True)
+    if PROXY_IP: return proxy_config_files(domain,profiles,targets,True,True)
     # Reuse the existing signature/exclusion/allowlist generator; scope its
     # bucket to exact host plus effective server before HTTP inheritance.
     tag='sg_'+hashlib.sha256(domain.encode('ascii')).hexdigest()[:16]
@@ -583,7 +585,75 @@ def fastpanel_config_files(domain,profiles,targets,crawlers):
     body=decode(body)
     if body.count(old)!=1: fail('Unexpected rate generator output')
     body=body.replace(old,scope_map+'\nlimit_req_zone $'+tag+'_scoped ')
-    return [(global_path,(body+decode(files[1][1])).encode('ascii'))]
+    return [(global_path,(body+'\n'.join(rate_snippet(tag,True))+'\n').encode('ascii'))]
+
+RATE_DIRECTIVE=re.compile(r'(?m)(?:^|[;{}])\s*limit_req(?:_zone|_status|_dry_run|_log_level)?\s+')
+
+def is_fastpanel_plan(domain,targets):
+    pattern=re.compile(r'^/etc/nginx/fastpanel2-sites/[A-Za-z0-9_-]+/'+re.escape(domain)+r'[.]conf$')
+    return bool(targets) and all(pattern.match(p) for p,_ in targets)
+
+def shared_settings(mode):
+    # Stable format for co-owned settings, independent of script version.
+    if mode not in ('observe','rate'): fail('Invalid shared HTTP mode')
+    rows=['# Managed by Server Guard shared HTTP settings v1','limit_req_status 429;']
+    if mode=='observe': rows.append('limit_req_dry_run on;')
+    return (os.path.join(GLOBAL,'server-guard-http-settings.conf'),('\n'.join(rows)+'\n').encode('ascii'))
+
+def validate_shared(entry,mode):
+    path,body=shared_settings(mode)
+    if not isinstance(entry,(tuple,list)) or len(entry)!=2 or entry[0]!=path or entry[1]!=decode(body):
+        fail('Invalid shared HTTP settings in manifest')
+    return path,body
+
+def verified_managed_file(path,body):
+    trusted_dir(os.path.dirname(path))
+    st=os.lstat(path)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_mode & 0o022 or read_bytes(path)!=body:
+        fail('Managed configuration changed: '+path)
+
+def shared_inventory():
+    if not os.path.lexists(STATE): return []
+    trusted_dir(STATE)
+    paths=glob.glob(os.path.join(STATE,'*.json'))
+    profiles=managed_profiles()
+    if len(paths)!=len(profiles): fail('Cannot verify all manifests; shared HTTP changes refused')
+    found=[]
+    for name,data,_ in profiles:
+        if 'shared' in data:
+            validate_shared(data['shared'],data.get('mode'))
+            found.append((name,data))
+    return found
+
+def shared_rate_plan(dump,domain):
+    # Only verified managed policies with separate host keys and one shared
+    # mode may coexist. Never override an external rule or mix modes.
+    mode='observe' if OBSERVE else 'rate'
+    path,body=shared_settings(mode)
+    inventory=shared_inventory()
+    owned={}
+    for name,data in inventory:
+        if name==domain: fail('Existing HTTP policy for this domain; rollback first')
+        if data.get('mode')!=mode: fail('Existing FastPanel HTTP policies use another mode; observe and enforce cannot be mixed')
+        entries=data['files']
+        expected=os.path.join(GLOBAL,'server-guard-'+hashlib.sha256(name.encode('ascii')).hexdigest()[:16]+'.conf')
+        if len(entries)!=1 or not isinstance(entries[0],(tuple,list)) or len(entries[0])!=2 or entries[0][0]!=expected:
+            fail('Invalid FastPanel HTTP profile manifest: '+name)
+        p,raw=entries[0]; content=raw.encode('ascii')
+        verified_managed_file(p,content); owned[p]=content
+    if inventory:
+        verified_managed_file(path,body); owned[path]=body
+    elif os.path.lexists(path): fail('Orphaned shared HTTP settings; inspect state before applying')
+    seen=set()
+    for p,section in sections(dump):
+        if RATE_DIRECTIVE.search(section):
+            if p not in owned: fail('Existing unmanaged limit_req configuration: '+p)
+            if section.rstrip('\n')!=decode(owned[p]).rstrip('\n'):
+                fail('Loaded managed rate configuration does not match manifest: '+p)
+            seen.add(p)
+    if seen!=set(owned): fail('Cannot verify loaded managed HTTP settings and profiles')
+    if RATE_DIRECTIVE.search(dump) and not seen: fail('Unrecognized existing rate configuration')
+    return [] if inventory else [(path,body)]
 
 def config_files(domain, profiles, targets, crawlers=()):
     key=hashlib.sha256(domain.encode('ascii')).hexdigest()[:16]
@@ -764,6 +834,14 @@ def rollback(domain):
     backend=data.get('backend','nginx')
     if backend not in ('nginx','apache'): fail('Invalid manifest backend')
     files=[(p,body.encode('ascii')) for p,body in data['files']]
+    if 'shared' in data:
+        shared=validate_shared(data['shared'],data.get('mode'))
+        others=[item for item in shared_inventory() if item[0]!=domain]
+        if others:
+            if any(item[1].get('mode')!=data.get('mode') for item in others): fail('Inconsistent shared HTTP mode; manual review required')
+            verified_managed_file(*shared)
+        else:
+            files.append(shared)
     # Preflight all managed files before removing any.
     for p,body in files:
         trusted_dir(os.path.dirname(p))
@@ -815,7 +893,12 @@ def protection_status(domain=''):
             print('Защита: НЕТ ЗАРЕГИСТРИРОВАННЫХ ПРОФИЛЕЙ.'); return
         if len(profiles)!=len(paths): print('ВНИМАНИЕ: часть журналов не удалось проверить.')
         for name,data,_ in profiles:
-            files=data['files']; verified=bool(files)
+            files=list(data['files']); verified=bool(files)
+            if 'shared' in data:
+                try:
+                    path,body=validate_shared(data['shared'],data.get('mode'))
+                    files.append([path,decode(body)])
+                except (GuardError,ValueError,TypeError): verified=False
             for entry in files:
                 try:
                     path,body=entry
@@ -860,6 +943,7 @@ def repeat_menu(profiles):
     print('ROLLBACK TARGET',name,'backend='+data.get('backend','nginx'))
     for item in data['files']:
         print('REMOVE MANAGED FILE',item[0])
+    if 'shared' in data: print('Shared HTTP settings are removed only when the last referencing profile is removed.')
     if tty_choice('Remove this profile? [y/N]: ') not in ('y','yes'): return False
     lock=state_setup()
     try:
@@ -886,14 +970,15 @@ def preflight(domain,profiles,crawlers):
         return plan
     required(['systemctl','is-active','nginx'])
     dump=nginx_dump()
-    if POLICY=='rate' and re.search(r'(?m)(?:^|[;{}])\s*limit_req(?:\s|_status\s|_dry_run\s)',dump):
+    fastpanel=bool(re.search(r'(?m)^# configuration file /etc/nginx/fastpanel2-sites/[^/]+/'+re.escape(domain)+r'[.]conf:',dump))
+    if POLICY=='rate' and not fastpanel and RATE_DIRECTIVE.search(dump):
         fail('Existing limit_req policy detected; refusing to override inheritance. Use explicit --policy block or integrate manually.')
     if ALLOW and re.search(r'(?im)(?:^|[;{}])\s*(?:real_ip_header|set_real_ip_from|real_ip_recursive)\s+',dump):
         fail('IP allowlist with a configured proxy chain requires manual trust review; no automatic changes')
     if PROXY_IP and (BACKEND!='nginx' or POLICY!='rate' or crawlers or ALLOW): fail('Proxy profile supports Nginx rate only')
-    if '/fastpanel2-sites/' in dump and re.search(r'(?m)^# configuration file /etc/nginx/fastpanel2-sites/[^/]+/'+re.escape(domain)+r'[.]conf:',dump):
+    if fastpanel:
         targets=fastpanel_targets(dump,domain)
-        files=fastpanel_config_files(domain,profiles,targets,crawlers)
+        files=fastpanel_config_files(domain,profiles,targets,crawlers)+shared_rate_plan(dump,domain)
     else:
         targets=target_includes(dump,domain)
         files=proxy_config_files(domain,profiles,targets) if PROXY_IP else config_files(domain,profiles,targets,crawlers)
@@ -936,8 +1021,8 @@ def show_plan(result,crawlers,plan):
         print('PROXY SCOPE: exact effective server/host, logged address, UA and GET/HEAD PHP endpoint; one shared bucket. No proxy IP block or real-IP trust changes.')
         print('Ordinary users with matching signatures can be rate limited. Origin probe does not validate traffic through the proxy.')
         for g in result['selected']: print('  MATCH',g['route'],'requests='+str(g['requests']),'UA='+g['ua'])
-    if plan is not None and any('/fastpanel2-sites/' in p for p,_ in plan[1]):
-        print('FASTPANEL: new host-scoped HTTP include only; existing panel files untouched. Existing limit_req directives, including another managed policy, cause refusal.')
+    if plan is not None and is_fastpanel_plan(result['domain'],plan[1]):
+        print('FASTPANEL: host-scoped HTTP include only; existing panel files untouched. Multiple managed domains may share one mode; unmanaged rate policies or mixed observe/enforce are refused.')
     if OBSERVE: print('OBSERVE: Nginx records excess matches but does not reject them. This is a real configuration change.')
     if POLICY=='rate': print('Coverage estimates matched traffic, not rejected traffic; burst allowance and timing affect the result.')
     if ALLOW: print('Allowlist exclusions are not subtracted from sample coverage.')
@@ -961,7 +1046,8 @@ def apply(domain,profiles,crawlers,expected=None):
     plan=preflight(domain,profiles,crawlers)
     if expected is not None and plan!=expected: fail('Configuration changed after preview; run Server Guard again')
     _,targets,files=plan
-    strict_health=bool(PROXY_IP or any('/fastpanel2-sites/' in p for p,_ in targets))
+    fastpanel=is_fastpanel_plan(domain,targets)
+    strict_health=bool(PROXY_IP or fastpanel)
     before={}
     for _,listener in targets:
         before[listener]=http_probe(domain,listener,'Mozilla/5.0','/')
@@ -971,7 +1057,12 @@ def apply(domain,profiles,crawlers,expected=None):
     if preflight(domain,profiles,crawlers)!=plan: fail('Configuration changed during probes; no changes made')
     path=manifest(domain)
     RUN_RESULT='Применение начато; при ошибке проверьте журнал и конфигурацию.'
-    atomic_new(path,json.dumps({'domain':domain,'expires_at':int(time.time())+TTL if TTL else 0,'backend':BACKEND,'mode':'observe' if OBSERVE else POLICY,'files':[(p,decode(body)) for p,body in files]}).encode('ascii'),0o600)
+    record={'domain':domain,'expires_at':int(time.time())+TTL if TTL else 0,'backend':BACKEND,'mode':'observe' if OBSERVE else POLICY,'files':[(p,decode(body)) for p,body in files]}
+    if fastpanel:
+        shared_path,shared_body=shared_settings(record['mode'])
+        record['shared']=[shared_path,decode(shared_body)]
+        record['files']=[entry for entry in record['files'] if entry[0]!=shared_path]
+    atomic_new(path,json.dumps(record).encode('ascii'),0o600)
     created=[]; reload_attempted=False
     try:
         for p,body in files:

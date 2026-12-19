@@ -1,4 +1,4 @@
-# Server Guard 0.11.0-rc1 — reverse proxy and FastPanel (release candidate)
+# Server Guard 0.11.0-rc2 — reverse proxy and FastPanel (release candidate)
 
 **Do not replace a production installation before reviewing the CI results and testing a staging vhost.** This is an opt-in mitigation, not a guarantee of DDoS protection.
 
@@ -6,7 +6,7 @@
 - FastPanel frontend and backend filenames resolve to the actual domain, frontend preferred. One log per domain, not double counting the proxy/backend. An absent frontend is not silently selected in explicit proxy mode.
 - `--proxy-ip`: operator supplies a known reverse proxy IPv4 as it appears in the frontend log. Candidate selection uses repeated exact PHP paths, exact User-Agent, GET/HEAD and frequency/concentration instead of requiring many logged IPs. Does not read untrusted forwarding headers, configure real-IP trust or block a proxy.
 - Common authentication, registration, messaging, administrative and payment paths are excluded from this proxy heuristic. Unknown applications can still have sensitive custom routes; review the plan. A User-Agent is not a verified identity.
-- FastPanel: for recognized dedicated site files and redirect blocks, generate a separate, host-scoped HTTP-level Nginx include. No edits to existing vhosts or anti-bot maps. Existing rate-limit directives (including any other active Server Guard rate policy) conservatively prevent integration; this RC supports one such active policy at a time. Unknown layout, unsupported listeners, unhealthy origin probes or failed configuration checks refuse/roll back.
+- FastPanel: for recognized dedicated site files and redirect blocks, generate a separate, host-scoped HTTP-level Nginx include. No edits to existing vhosts or anti-bot maps. Existing unmanaged rate-limit directives conservatively prevent integration. Multiple verified FastPanel profiles may be active concurrently in the same mode (all observe or all enforce), with separate per-domain buckets and one reference-counted shared settings file. Removing one profile does not remove another; the shared file is removed with the last profile. Mixed modes are refused. Unknown layout, unsupported listeners, unhealthy origin probes or failed configuration checks refuse/roll back.
 - Proxy enforcement needs an explicit rate and interactive approval. A shared bucket caps **matching traffic**, not each visitor; legitimate users matching the signature may be affected. Use observation first. Nginx older than 1.17.1 may not support observation; config testing must succeed before reload.
 
 ## Quick workflow (replace examples)
@@ -22,7 +22,9 @@ bash server_guard.sh --apply --rate 2 --domain example.test --proxy-ip 192.0.2.1
 bash server_guard.sh --rollback example.test
 ```
 
-For expiry use the existing `--ttl` with the matching installed expiry worker or explicitly configured external expiry. No client server is modified by building/testing this branch. Normal-origin probes are not proof that the upstream proxy is correctly passing client addresses; verify the edge separately. See [NGINX rate limiting](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html) (empty key, inheritance, observation), [NGINX Real IP](https://nginx.org/en/docs/http/ngx_http_realip_module.html), [BunkerWeb](https://github.com/bunkerity/bunkerweb) and [CrowdSec](https://github.com/crowdsecurity/crowdsec) for architectural references. This implementation uses native Nginx features and original code; no third-party source is vendored.
+To protect multiple FastPanel vhosts, repeat the explicit per-domain command in the same mode. Roll back each observed profile before switching to enforcement. No unrelated or unmanaged limit_req rules are overwritten.
+
+For expiry use the existing `--ttl` with the matching installed expiry worker or explicitly configured external expiry. No client server is modified by building/testing this branch. Normal-origin probes are not proof that the upstream proxy is correctly passing client addresses; verify the edge separately. See [NGINX rate limiting](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html) (empty key, inheritance, observation), [NGINX Real IP](https://nginx.org/en/docs/http/ngx_http_realip_module.html), [BunkerWeb](https://github.com/bunkerity/bunkerweb) and [CrowdSec](https://github.com/crowdsecurity/crowdsec) for architectural references. The [CrowdSec aggressive non-static crawl scenario](https://github.com/crowdsecurity/hub/blob/master/scenarios/crowdsecurity/http-crawl-non_statics.yaml) informs the traffic-grouping approach; [BunkerWeb](https://github.com/bunkerity/bunkerweb) informs the separated HTTP/site policy design. The code uses native Nginx features and original logic, without vendoring AGPL-licensed BunkerWeb source into this MIT project.
 
 ---
 
