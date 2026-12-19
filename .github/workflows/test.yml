@@ -16,6 +16,7 @@ jobs:
       - run: bash server_guard.sh --version
       - run: sudo python3 test_guard.py
       - run: python3 benchmark_guard.py
+      - run: python3 benchmark_nginx.py
   centos-stream:
     runs-on: ubuntu-24.04
     container: quay.io/centos/centos:stream9
@@ -26,6 +27,7 @@ jobs:
       - run: bash server_guard.sh --version
       - run: python3 test_guard.py
       - run: python3 benchmark_guard.py
+      - run: python3 benchmark_nginx.py
   centos7:
     runs-on: ubuntu-24.04
     steps:
@@ -42,6 +44,7 @@ jobs:
       - run: bash server_guard.sh --version
       - run: python3 test_guard.py
       - run: python3 benchmark_guard.py
+      - run: python3 benchmark_nginx.py
       - run: python3 test_guard_legacy.py
 
   almalinux8:
@@ -55,4 +58,5 @@ jobs:
       - run: sha256sum -c SHA256SUMS
       - run: python3 test_guard.py
       - run: python3 benchmark_guard.py
+      - run: python3 benchmark_nginx.py
       - run: python3 test_guard_legacy.py

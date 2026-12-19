@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Server Guard 0.12.0 — Linux / Bash 4.2+ / Python 2.7 or 3
+# Server Guard 0.13.0 — Linux / Bash 4.2+ / Python 2.7 or 3
 set -o pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C PYTHONIOENCODING=utf-8
 cd / || exit 1
@@ -13,7 +13,7 @@ exec /usr/bin/env -i PATH="$PATH" LC_ALL=C PYTHONIOENCODING=utf-8 "$PY" -s -B - 
 from __future__ import print_function
 import argparse, calendar, collections, datetime, errno, fcntl, glob, hashlib
 import json, os, re, stat, subprocess, sys, tempfile, time, socket, fnmatch, signal, contextlib, select
-VERSION = '0.12.0'
+VERSION = '0.13.0'
 BACKEND = 'nginx'
 POLICY = 'block'
 RATE = 5
@@ -274,6 +274,26 @@ def proxy_candidates(lines, now):
                              'ips':1,'peak':peak,'errors':0,'proxy':PROXY_IP})
     return sorted(selected,key=lambda g:(-g['requests'],g['ua'],g['route']))[:8]
 
+def route_sample(lines,now,route):
+    if not ROUTE.match(route) or protected_path(route): fail('Unsafe measurement route')
+    end=(now//60)*60; start=end-300; cache={}; first=None; last=None
+    codes=collections.Counter()
+    for line in lines:
+        if len(line)>MAX_LOG_LINE: continue
+        m=LOG.match(line)
+        if not m: continue
+        ip,stamp,method,raw,code,ua=m.groups()
+        if not ip_bytes(ip): continue
+        if stamp not in cache: cache[stamp]=timestamp(stamp)
+        ts=cache[stamp]
+        if ts is None: continue
+        first=ts if first is None else min(first,ts)
+        last=ts if last is None else max(last,ts)
+        if start<=ts<end and method in ('GET','HEAD') and raw.split('?',1)[0]==route:
+            codes[code]+=1
+    return {'start':start,'end':end,'codes':dict(codes),'requests':sum(codes.values()),
+            'boundary_coverage':first is not None and first<=start and last>=end-60}
+
 def behavioral_candidates(lines,now):
     # IPs and UAs are evidence, not attribution. Never derive firewall rules.
     end=now//60
@@ -506,6 +526,7 @@ def inspect(domain):
                     print('  BEHAVIOR:',g['route'],'score='+str(g['score']),'requests='+str(g['requests']),'peak/min='+str(g['peak']),'ips='+str(g['ips']),'UA_count='+str(g['agents']),'baseline/min='+str(g['baseline_rpm']),'signals='+', '.join(g['reasons']))
                 if behavior and not result['selected'] and not result['crawlers']:
                     result['selected']=[behavior[0]]
+                    result['measurement']=route_sample(lines,now,behavior[0]['route'])
             if PROXY_IP:
                 result['selected']=proxy_candidates(lines,now)
                 result['crawlers']=[]
@@ -1283,6 +1304,32 @@ def menu_remove_all():
         print(RUN_RESULT,file=sys.stderr); raise
     finally: os.close(lock)
 
+def measurement_report(domain=''):
+    profiles=managed_profiles(domain)
+    available=[(name,data) for name,data,_ in profiles if isinstance(data.get('measurement'),dict) and data.get('phase')=='active']
+    if not available:
+        print('Нет активных профилей с исходным замером; эта функция доступна для новых точных route-профилей.'); return
+    for i,(name,_) in enumerate(available,1): print('%d) %s'%(i,name))
+    index=0 if len(available)==1 else choose_number('Выберите профиль (Enter = отмена): ',len(available))
+    if index is None: return
+    name,data=available[index]; meta=data['measurement']; route=meta['route']
+    now=int(time.time())
+    if not valid_domain(name) or not ROUTE.match(route) or protected_path(route): fail('Invalid measurement manifest')
+    if now//60*60-300<meta['recorded_at']+60:
+        print('Недостаточно времени для отдельного пятиминутного окна после применения. Повторите вручную позднее.'); return
+    fresh=route_sample(sample_file(meta['log']),now,route)
+    prior=meta['before']
+    print('=== СРАВНЕНИЕ HTTP '+name+' '+route+' ===')
+    for label,window in (('BEFORE',prior),('AFTER',fresh)):
+        print(label,time.strftime('%Y-%m-%dT%H:%MZ',time.gmtime(window['start'])),
+              'requests='+str(window['requests']),'status='+json.dumps(window['codes'],sort_keys=True),
+              'sample_boundary_coverage='+str(window['boundary_coverage']))
+    if not prior['boundary_coverage'] or not fresh['boundary_coverage']:
+        print('Выборка ограничена или лог ротирован; прямое сравнение недостоверно.')
+    print('HTTP 429 may come from other rules/application. Access log is not proof of backend work or malicious attribution.')
+    print('No automatic threshold changes; current CPU snapshot:')
+    cpu()
+
 def startup_menu(domain):
     print('\n========================================')
     print(' SERVER GUARD '+VERSION+' | HTTP Anti-Flood')
@@ -1310,8 +1357,10 @@ def startup_menu(domain):
         print('4) Защита сайта за известным обратным прокси')
         print('5) Наблюдение HTTP без отклонения запросов')
         print('6) Углубленный HTTP-анализ (история)')
+        print('7) Сравнение HTTP до и после защиты')
         print('0) Выход')
-        choice=tty_choice('Выберите [0/1/2/3/4/5/6]: ')
+        choice=tty_choice('Выберите [0/1/2/3/4/5/6/7]: ')
+        if choice=='7': measurement_report(domain); return None
         if choice in ('1','2','3'): diagnostics_menu(domain,choice); return None
         if choice in ('4','5','6'): return {'4':'4','5':'3','6':'deep'}[choice]
     return None
@@ -1436,9 +1485,12 @@ def show_plan(result,crawlers,plan):
     print('TARGET',result['domain'],'profiles='+str(len(result['selected'])),'crawlers='+','.join(crawlers))
     print('Source log:',result.get('log','none; explicitly requested crawler policy'))
     matched,total,matched_dynamic,dynamic=estimate(result,crawlers)
-    if total: print('ESTIMATE sampled requests matching proposed protection: at least %d/%d (%.1f%%)'%(matched,total,100.0*matched/total))
-    else: print('ESTIMATE no traffic sample available')
-    if dynamic: print('ESTIMATE sampled dynamic PHP requests matching protection: at least %d/%d (%.1f%%)'%(matched_dynamic,dynamic,100.0*matched_dynamic/dynamic))
+    if is_behavior(result['selected']):
+        print('ESTIMATE exact route sample (complete minute buckets):',result['selected'][0]['requests'],'eligible requests; no cross-window percentage')
+    else:
+        if total: print('ESTIMATE sampled requests matching proposed protection: %d/%d (%.1f%%)'%(matched,total,100.0*matched/total))
+        else: print('ESTIMATE no traffic sample available')
+        if dynamic: print('ESTIMATE sampled dynamic PHP requests matching protection: %d/%d (%.1f%%)'%(matched_dynamic,dynamic,100.0*matched_dynamic/dynamic))
     print('This is sample coverage, not a CPU or latency forecast. Actual backend savings depend on traffic and request cost.')
     print('Current server load (short snapshot):'); cpu()
     if plan is not None:
@@ -1485,7 +1537,7 @@ def confirm():
         print('No interactive confirmation available. No changes.',file=sys.stderr)
         return False
 
-def apply(domain,profiles,crawlers,expected=None):
+def apply(domain,profiles,crawlers,expected=None,evidence=None):
     global RUN_RESULT
     plan=preflight(domain,profiles,crawlers)
     if expected is not None and plan!=expected: fail('Configuration changed after preview; run Server Guard again')
@@ -1502,6 +1554,9 @@ def apply(domain,profiles,crawlers,expected=None):
     path=manifest(domain)
     RUN_RESULT='Применение начато; при ошибке проверьте журнал и конфигурацию.'
     record={'domain':domain,'phase':'pending','expires_at':int(time.time())+TTL if TTL else 0,'backend':BACKEND,'mode':'observe' if OBSERVE else POLICY,'files':[(p,decode(body)) for p,body in files]}
+    if evidence and is_behavior(profiles) and evidence.get('measurement') and evidence.get('log'):
+        record['measurement']={'route':profiles[0]['route'],'log':evidence['log'],
+                               'before':evidence['measurement'],'recorded_at':int(time.time())}
     if fastpanel:
         shared_path,shared_body=shared_settings(record['mode'])
         record['shared']=[shared_path,decode(shared_body)]
@@ -1851,7 +1906,7 @@ def main():
         RUN_RESULT='Анализ устарел; запустите повторно. Изменения не внесены.'
         print(RUN_RESULT); return
     lock=state_setup()
-    try: apply(result['domain'],result['selected'],crawlers,expected=plan)
+    try: apply(result['domain'],result['selected'],crawlers,expected=plan,evidence=result)
     finally: os.close(lock)
 if __name__=='__main__':
     for sig in (signal.SIGHUP,signal.SIGTERM): signal.signal(sig,interrupted)

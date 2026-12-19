@@ -1,3 +1,6 @@
+0.13.0: added before/after route measurement and isolated Nginx benchmark. Verify final CI.
+0.12.0: all six jobs passed: https://github.com/lyfreedomitsme/server-guard/actions/runs/50490689153
+
 0.12.0: behavioral detector and offline benchmark added; verify current CI results before release.
 
 0.11.1: final menu and safety regression tests; check GitHub Actions for this revision. First audit revision passed all six CI jobs: https://github.com/lyfreedomitsme/server-guard/actions/runs/50488995953

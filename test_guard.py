@@ -13,6 +13,23 @@ def line(ip, ua=UA,path='/viewforum.php?token=hidden',status='200',stamp=STAMP):
 class Tests(unittest.TestCase):
     def setUp(self):
         scope.update(BACKEND='nginx',POLICY='block',RATE=5,ALLOW=[],TTL=0,EXTRA_INCLUDE=None,EXTRA_LOG=None,VERIFY_DNS=False,CF_CHECK=False,EXTERNAL_EXPIRY=False,WORDPRESS=False,OBSERVE=False,HISTORY=None,AUTO_SCAN=False,VERBOSE=True,PROXY_IP=None,QUICK=False,SCAN_SECONDS=20,SCAN_PARTIAL=False,MENU_HINTS=[])
+    def test_route_sample_status_and_window(self):
+        def stamp(minute): return time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime((NOW//60+minute)*60))
+        rows=[line('192.0.2.1',path='/index.php',stamp=stamp(-6))]
+        rows += [line('192.0.2.1',path='/index.php?token=hidden',stamp=stamp(-5),status='429')]
+        rows += [line('192.0.2.1',path='/index.php',stamp=stamp(-1),status='200')]
+        rows += [line('192.0.2.1',path='/index.php',stamp=stamp(-1),status='503')]
+        rows += [line('192.0.2.1',path='/login.php',stamp=stamp(-1))]
+        rows += [line('192.0.2.1',path='/index.php',stamp=stamp(0))]
+        a=scope['route_sample'](rows,NOW,'/index.php')
+        self.assertEqual(a['codes'],{'429':1,'200':1,'503':1})
+        self.assertTrue(a['boundary_coverage']); self.assertNotIn('hidden',str(a))
+        self.assertFalse(scope['route_sample'](rows[2:4],NOW,'/index.php')['boundary_coverage'])
+    def test_measurement_menu_read_only(self):
+        choices=['2','7']; calls=[]
+        with patch.dict(scope,{'tty_choice':lambda p:choices.pop(0),'measurement_report':calls.append,'state_setup':lambda:self.fail('write')}):
+            self.assertIsNone(scope['startup_menu']('example.test'))
+        self.assertEqual(calls,['example.test'])
     def test_behavior_rotating_clients_and_prior_traffic(self):
         def stamp(minute): return time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime((NOW//60+minute)*60+10))
         rows=[]
