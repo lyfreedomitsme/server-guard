@@ -67,16 +67,108 @@ class Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             p=pathlib.Path(td)/'busy.log'
             p.write_text('\n'.join(rows(55))+'\nunfinished')
-            basic,expanded,depth=scope['live_sample'](str(p),NOW//60*60+55)
+            now=NOW//60*60+55
+            def scan(lines,depth): return scope['behavioral_candidates'](lines,now,depth=depth)
+            basic,profiles,depth=scope['live_sample'](str(p),now,consume=scan)
             self.assertEqual(len(basic),10000)
-            self.assertEqual(len(expanded),71000)
+            self.assertEqual(depth['lines'],71000)
             self.assertEqual(depth['minutes'],5)
             self.assertTrue(depth['extended'])
-            self.assertEqual(scope['behavioral_candidates'](expanded,NOW)[0]['requests'],60000)
-            self.assertEqual(scope['route_sample'](expanded,NOW,'/index.php')['requests'],60000)
+            self.assertEqual(profiles[0]['requests'],60000)
+            self.assertEqual(profiles[0]['measurement']['requests'],60000)
             self.assertEqual(scope['sample_file'](str(p)),basic)
             with self.assertRaises(scope['ScanDeadline']):
                 scope['live_sample'](str(p),NOW,-1)
+    def test_streaming_1700_rps_preserves_control_traffic(self):
+        # 100 clients at 16/17 rps, a control at 5 rps and a separate catalog.
+        base=NOW//60*60
+        with tempfile.TemporaryDirectory() as td:
+            p=pathlib.Path(td)/'access.log'
+            with p.open('w') as f:
+                for sec in range(-120,0):
+                    stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime(base+sec))
+                    batch=[line('192.0.2.%d'%(1+i),'client/%d'%i,'/index.php',stamp=stamp)+'\n' for i in range(100)]
+                    f.writelines(batch*16+batch[:90])
+                    for path in ('/index.php','/catalog.php'):
+                        f.write((line('192.0.2.200','visitor',path,stamp=stamp)+'\n')*5)
+            def scan(lines,depth):
+                self.assertIs(iter(lines),lines)
+                return scope['behavioral_candidates'](lines,base,group_sources=True,depth=depth)
+            basic,profiles,depth=scope['live_sample'](str(p),base,consume=scan)
+            self.assertEqual(len(basic),10000)
+            self.assertEqual((depth['lines'],depth['minutes']),(204000,2))
+            self.assertEqual(len(profiles),1)
+            g=profiles[0]
+            self.assertFalse(g['early'])
+            self.assertEqual(len(g['peers']),100)
+            self.assertNotIn('192.0.2.200',g['peers'])
+            self.assertEqual(g['route_requests'],203400)
+            self.assertEqual(g['measurement']['codes'],{'200':202800})
+            self.assertEqual(g['requests'],202800)
+    def test_rapid_windows_at_arbitrary_seconds(self):
+        for offset in (0,1,14,30,59):
+            now=NOW//60*60+offset
+            rows=[]
+            for sec in range(-15,0):
+                stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime(now+sec))
+                rows.extend([line('192.0.2.1',path='/news.php',stamp=stamp)]*60)
+                rows.extend([line('192.0.2.2',path='/news.php',stamp=stamp)]*40)
+                rows.extend([line('192.0.2.3',path='/news.php',stamp=stamp)]*5)
+            diag={}
+            g=scope['behavioral_candidates'](rows,now,diagnostics=diag,group_sources=True)[0]
+            self.assertTrue(g['early'])
+            self.assertEqual(diag['rapid'],['/news.php'])
+            self.assertEqual(g['peers'],['192.0.2.1','192.0.2.2'])
+            self.assertNotIn('measurement',g)
+            self.assertEqual(g['peak'],500)
+            self.assertEqual(g['requests'],1500)
+    def test_short_burst_protected_paths_and_future_do_not_trigger_rapid(self):
+        now=NOW//60*60+35
+        for path,seconds in [('/news.php',[-1]),('/news.php',[-14,-9,-4]),
+                             ('/news.php',range(15)),('/login.php',range(-15,0)),
+                             ('/news.php?token=hidden',range(-15,0))]:
+            rows=[]
+            for sec in seconds:
+                stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime(now+sec))
+                rows.extend([line('192.0.2.10',path=path,stamp=stamp)]*500)
+            self.assertFalse(scope['behavioral_candidates'](rows,now))
+    def test_rapid_cannot_enforce_or_widen(self):
+        result={'domain':'example.test','selected':[dict(kind='route',early=True,route='/news.php')],'crawlers':[]}
+        argv=['guard','--apply','--domain','example.test','--rate','5']
+        with patch.object(os,'geteuid',return_value=0),patch.dict(scope,{
+                'inspect':lambda *a,**kw:[(300,result)],'detect_backend':lambda:'nginx','print_platform':lambda:None,
+                'preflight':lambda *a:self.fail('early enforcement must stop before planning'),
+                'state_setup':lambda:self.fail('must not write')}):
+            with patch.object(scope['sys'],'argv',argv): self.assertEqual(scope['main'](),5)
+            for flag in ('--yes','--shared-route'):
+                with patch.object(scope['sys'],'argv',argv+[flag]),self.assertRaises(scope['GuardError']): scope['main']()
+    def test_slow_repeaters_never_form_shared_group(self):
+        rows=[]
+        for minute in (-2,-1):
+            for sec in range(20):
+                stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime((NOW//60+minute)*60+sec))
+                for i in range(24):
+                    rows.extend([line('192.0.2.%d'%(i+1),'ua/%d'%i,'/news.php',stamp=stamp)]*5)
+        g=scope['behavioral_candidates'](rows,NOW,group_sources=True)[0]
+        self.assertNotIn('peers',g)
+    def test_stream_resource_ceiling_never_allows_partial_rule(self):
+        with patch.dict(scope,{'ROUTE_MAX_KEYS':5}):
+            stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime(NOW-60))
+            with self.assertRaises(scope['RouteCapacity']):
+                scope['behavioral_candidates']([line('192.0.2.%d'%i,path='/news.php',stamp=stamp) for i in range(1,8)],NOW)
+    def test_cpu_capacity_and_pressure(self):
+        def files(path,*args):
+            if path=='/proc/self/cgroup': return io.StringIO('0::/parent/leaf\n')
+            if path=='/sys/fs/cgroup/parent/cpu.max': return io.StringIO('150000 100000')
+            if path=='/sys/fs/cgroup/parent/leaf/cpu.max': return io.StringIO('max 100000')
+            raise OSError()
+        with patch('builtins.open',files),patch.object(os,'sched_getaffinity',return_value=set(range(4))),patch.object(os,'getloadavg',return_value=(3,2,1)):
+            self.assertEqual(scope['available_cpus'](),1.5)
+            with patch('sys.stdout',new_callable=io.StringIO) as out:
+                scope['load_report']()
+                self.assertIn('LOAD_PER_CPU=2.00',out.getvalue())
+        with patch('builtins.open',side_effect=OSError()),patch.object(os,'sched_getaffinity',return_value={1}):
+            self.assertEqual(scope['available_cpus'](),1)
     def test_extended_limits_and_long_partial_records(self):
         with tempfile.TemporaryDirectory() as td:
             p=pathlib.Path(td)/'access.log'
@@ -84,12 +176,12 @@ class Tests(unittest.TestCase):
             self.assertEqual(scope['sample_file'](str(p)),['old','new'])
             p.write_bytes(b'one\ntwo\nthree\nfour\nfive\n')
             with patch.dict(scope,{'MAX_LINES':2,'ROUTE_MAX_LINES':4}):
-                basic,extended,depth=scope['live_sample'](str(p),NOW)
+                basic,extended,depth=scope['live_sample'](str(p),NOW,consume=lambda rows,d:list(rows)[::-1])
                 self.assertEqual(basic,['four','five'])
                 self.assertEqual(extended,['two','three','four','five'])
                 self.assertTrue(depth['limited'])
             with patch.dict(scope,{'MAX_BYTES':12,'ROUTE_MAX_BYTES':18}):
-                basic,extended,depth=scope['live_sample'](str(p),NOW)
+                basic,extended,depth=scope['live_sample'](str(p),NOW,consume=lambda rows,d:list(rows)[::-1])
                 self.assertEqual(basic,['four','five'])
                 self.assertEqual(extended,['three','four','five'])
                 self.assertLessEqual(depth['bytes'],18)
@@ -209,8 +301,10 @@ class Tests(unittest.TestCase):
         rows=[]
         for minute in (-2,-1):
             stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime((NOW//60+minute)*60))
-            for ip in ['192.0.2.1','2001:db8::1']:
-                rows.extend(line(ip,'client/%d'%i,'/news.php','503',stamp) for i in range(150))
+            for offset in (0,5,10):
+                stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime((NOW//60+minute)*60+offset))
+                for ip in ['192.0.2.1','2001:db8::1']:
+                    rows.extend(line(ip,'client/%d'%i,'/news.php','503',stamp) for i in range(50))
             rows.extend([line('192.0.2.2',path='/news.php',stamp=stamp)]*4)
         rows.extend([line('192.0.2.3',path='/news.php',stamp=stamp)]*30)
         profile=scope['behavioral_candidates'](rows,NOW,group_sources=True)[0]

@@ -28,12 +28,15 @@ with tempfile.NamedTemporaryFile() as log:
     for m in (-2,-1):
         stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime(now+m*60))
         for i in range(320):
+            stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime(now+m*60+i%15))
             log.write(('192.0.2.%d - - [%s] "GET /index.php HTTP/1.1" 503 2 "-" "client/%d"\n'%(1+i%2,stamp,i)).encode('ascii'))
     log.flush()
     scope['MAX_LINES']=100
-    basic,expanded,depth=scope['live_sample'](log.name,now)
-    assert len(basic)==100 and len(expanded)==640 and depth['minutes']==2
-    group=scope['behavioral_candidates'](expanded,now,group_sources=True)[0]
+    def scan(stream,depth):
+        return scope['behavioral_candidates'](stream,now,group_sources=True,depth=depth)
+    basic,groups,depth=scope['live_sample'](log.name,now,consume=scan)
+    assert len(basic)==100 and depth['lines']==640 and depth['minutes']==2
+    group=groups[0]
     assert group['peers']==['192.0.2.1','192.0.2.2']
-    assert scope['route_sample'](expanded,now,'/index.php',peers=group['peers'])['requests']==640
+    assert group['measurement']['requests']==640
 print('PASS: extended route sample and repeated source group')
