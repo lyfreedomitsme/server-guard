@@ -1,3 +1,31 @@
+0.17.0 — local pre-release checks
+
+Debian 13, Python 3.13.5, Nginx 1.26.3, Apache 2.4.72. All 73 tests passed as root
+in a disposable offline container, including live Nginx scope checks for a second
+source. Python 2.7 and 3 passed the legacy fixture including extended sampling.
+The isolated group benchmark at 2 requests/s admitted 5 of 120 load requests
+to the backend and all 20 same-route requests outside the two-address group.
+
+Extra local checks with synthetic data (no production access)
+- The CLI reported all 60,000 route requests in a five-minute, 200 requests/s
+  log. At 100 requests/s the detector found a profile at offsets 0, 15, 30, 45
+  and 55 seconds. The generic report retained its 10,000-line bound.
+- 41 virtual hosts x 10,000 lines. A short budget stopped the scan, the default
+  budget covered the 40 newest sites. The remaining site was selectable by domain.
+- Two local vhosts with a Python backend. 24 waves x 960 requests across baseline,
+  observation, rate and rollback. In the repeated-source test the selected group
+  received 1,779 rate responses out of 1,800 load requests. All 360 same-route
+  control requests from two other addresses reached the backend.
+- PHP-FPM 8.4.29 and SQLite in WAL mode. 50 repeated loopback sources sent 900
+  requests over 15 seconds. Another 30 same-route requests came from two outside
+  addresses and 15 targeted the catalog. At 5 requests/s, the group policy admitted
+  85 load requests and all 45 controls. Per-address limiting admitted all 900
+  load requests. Explicit whole-route limiting rejected 25 of the 30 same-route
+  controls. Both observation and rollback admitted every request.
+- An earlier PHP run stopped on an unexpected response. The original SQLite mode
+  passed a targeted rerun. Cause unconfirmed. Local systemctl adapter with real
+  Nginx reloads, no real systemd or hosting panels. Results are workload specific.
+
 0.16.0: fault-injection tests and extended same-route distinct-source benchmark added; verify current CI.
 0.14.0: six CI jobs passed: https://github.com/lyfreedomitsme/server-guard/actions/runs/50491514225
 

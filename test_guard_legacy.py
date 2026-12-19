@@ -22,3 +22,18 @@ scope['POLICY']='rate'
 files=scope['config_files']('example.test',result['selected'],[('/tmp/test.conf',('127.0.0.1',80))])
 assert b'limit_req_zone' in files[0][1] and b'limit_req_status 429' in files[1][1]
 print('PASS: Python 2.7/3 parser, scope, profile analysis and rate configuration')
+# Keep the busy-tail parser and address grouping compatible with Python 2.7.
+import tempfile
+with tempfile.NamedTemporaryFile() as log:
+    for m in (-2,-1):
+        stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime(now+m*60))
+        for i in range(320):
+            log.write(('192.0.2.%d - - [%s] "GET /index.php HTTP/1.1" 503 2 "-" "client/%d"\n'%(1+i%2,stamp,i)).encode('ascii'))
+    log.flush()
+    scope['MAX_LINES']=100
+    basic,expanded,depth=scope['live_sample'](log.name,now)
+    assert len(basic)==100 and len(expanded)==640 and depth['minutes']==2
+    group=scope['behavioral_candidates'](expanded,now,group_sources=True)[0]
+    assert group['peers']==['192.0.2.1','192.0.2.2']
+    assert scope['route_sample'](expanded,now,'/index.php',peers=group['peers'])['requests']==640
+print('PASS: extended route sample and repeated source group')

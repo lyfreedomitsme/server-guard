@@ -32,6 +32,7 @@ class Tests(unittest.TestCase):
         scope['validate_reload_command'](info('/bin/kill','-s HUP $MAINPID'),binary)
         for path,tail in [('/bin/sh','-c reboot'),(binary,'-s stop'),(binary,'-c /tmp/other.conf -s reload'),('/bin/kill','-9 $MAINPID')]:
             with self.assertRaises(scope['GuardError']): scope['validate_reload_command'](info(path,tail),binary)
+    @unittest.skipUnless(os.geteuid()==0,'requires root-owned transaction files')
     def test_failed_rollback_reload_keeps_removed_files_and_journal(self):
         import json
         with tempfile.TemporaryDirectory() as td:
@@ -44,6 +45,7 @@ class Tests(unittest.TestCase):
                 self.assertFalse(conf.exists()); self.assertTrue(journal.exists())
                 with patch.dict(scope,{'backend_reload':lambda b:None}): scope['rollback']('example.test')
                 self.assertFalse(conf.exists()); self.assertFalse(journal.exists())
+    @unittest.skipUnless(os.geteuid()==0,'requires root-owned transaction files')
     def test_partial_apply_write_failure_rolls_back(self):
         with tempfile.TemporaryDirectory() as td:
             p=pathlib.Path(td); one=str(p/'first.conf'); two=str(p/'second.conf'); journal=p/'example.test.json'
@@ -56,6 +58,86 @@ class Tests(unittest.TestCase):
             with patch.dict(scope,{'STATE':td,'trusted_dir':lambda p:None,'preflight':lambda *a:plan,'atomic_new':inject,'http_probe':lambda *a:'200 0.1','cpu':lambda:None,'backend_reload':lambda *a:self.fail('reload before all writes')}):
                 with self.assertRaises(OSError): scope['apply']('example.test',[{'ua':UA,'route':'/viewforum.php'}],[])
             self.assertFalse(os.path.exists(one)); self.assertFalse(os.path.exists(two)); self.assertFalse(journal.exists())
+    def test_busy_log_preserves_signature_cap_and_completed_minutes(self):
+        def rows(offset):
+            for minute in range(-5,1):
+                stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime((NOW//60+minute)*60))
+                for i in range(12000 if minute else offset*200):
+                    yield line('192.0.2.%d'%(1+i%100),'client/%d'%(i%80),'/index.php',stamp=stamp)
+        with tempfile.TemporaryDirectory() as td:
+            p=pathlib.Path(td)/'busy.log'
+            p.write_text('\n'.join(rows(55))+'\nunfinished')
+            basic,expanded,depth=scope['live_sample'](str(p),NOW//60*60+55)
+            self.assertEqual(len(basic),10000)
+            self.assertEqual(len(expanded),71000)
+            self.assertEqual(depth['minutes'],5)
+            self.assertTrue(depth['extended'])
+            self.assertEqual(scope['behavioral_candidates'](expanded,NOW)[0]['requests'],60000)
+            self.assertEqual(scope['route_sample'](expanded,NOW,'/index.php')['requests'],60000)
+            self.assertEqual(scope['sample_file'](str(p)),basic)
+            with self.assertRaises(scope['ScanDeadline']):
+                scope['live_sample'](str(p),NOW,-1)
+    def test_extended_limits_and_long_partial_records(self):
+        with tempfile.TemporaryDirectory() as td:
+            p=pathlib.Path(td)/'access.log'
+            p.write_bytes(b'old\n'+b'a'*300000+b'\nnew\n'+b'b'*300000)
+            self.assertEqual(scope['sample_file'](str(p)),['old','new'])
+            p.write_bytes(b'one\ntwo\nthree\nfour\nfive\n')
+            with patch.dict(scope,{'MAX_LINES':2,'ROUTE_MAX_LINES':4}):
+                basic,extended,depth=scope['live_sample'](str(p),NOW)
+                self.assertEqual(basic,['four','five'])
+                self.assertEqual(extended,['two','three','four','five'])
+                self.assertTrue(depth['limited'])
+            with patch.dict(scope,{'MAX_BYTES':12,'ROUTE_MAX_BYTES':18}):
+                basic,extended,depth=scope['live_sample'](str(p),NOW)
+                self.assertEqual(basic,['four','five'])
+                self.assertEqual(extended,['three','four','five'])
+                self.assertLessEqual(depth['bytes'],18)
+    def test_multi_route_is_diagnostic_only(self):
+        rows=[]
+        for minute in range(-5,0):
+            stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime((NOW//60+minute)*60))
+            rows.extend(line('192.0.2.1',path='/item%d.php'%(i%10),stamp=stamp) for i in range(300))
+        diagnostics={}
+        self.assertEqual(scope['behavioral_candidates'](rows,NOW,diagnostics=diagnostics),[])
+        self.assertEqual(diagnostics['multi'],(10,1500))
+    def test_route_default_and_panel_bucket(self):
+        with patch.dict(scope,{'POLICY':'rate'}):
+            targets=[('/etc/nginx/site.d/example.test/rule.conf',('127.0.0.1',80))]
+            for extra,expected in [({},b'$binary_remote_addr;'),({'shared_route':True},b'flood;'),({'peer':'192.0.2.1'},b'flood;')]:
+                rule=dict(extra,kind='route',route='/index.php')
+                normal=scope['behavior_config_files']('example.test',[rule],targets,[])[0][1]
+                panel=scope['fastpanel_config_files']('example.test',[rule],targets,[])[0][1]
+                self.assertIn(expected,normal)
+                self.assertIn(normal,panel)
+                self.assertIn(b'limit_req zone=',panel)
+                self.assertIn(b'$server_name:$host:',panel)
+                self.assertIn(b'default "";',panel)
+            with self.assertRaises(scope['GuardError']):
+                scope['behavior_config_files']('example.test',[dict(rule,shared_route=True)],targets,[])
+    def test_shared_route_requires_explicit_choice(self):
+        args=['guard','--apply','--domain','example.test','--rate','5','--shared-route']
+        for argv in [args+['--yes'],args[:4]+args[6:],args+['--proxy-ip','192.0.2.1'],args+['--allow','192.0.2.1'],args[:2]+args[4:]]:
+            with patch.object(scope['sys'],'argv',argv),self.assertRaises(SystemExit) as exc: scope['main']()
+            self.assertEqual(exc.exception.code,2)
+        profile={'kind':'route','route':'/index.php'}
+        result={'domain':'example.test','selected':[profile],'crawlers':[]}
+        with patch.object(scope['sys'],'argv',args),patch.object(os,'geteuid',return_value=0),patch.dict(scope,{
+                'inspect':lambda d:[(100,result)],'detect_backend':lambda:'nginx','print_platform':lambda:None,
+                'preflight':lambda *a:('digest',[],[]),'show_plan':lambda *a:None,'tty_choice':lambda p:'y',
+                'confirm':lambda:self.fail('ordinary Y is insufficient'),'state_setup':lambda:self.fail('write')}):
+            self.assertEqual(scope['main'](),6)
+            self.assertTrue(profile['shared_route'])
+            profile['peer']='192.0.2.1'
+            with self.assertRaises(scope['GuardError']): scope['main']()
+    def test_apply_cli_status(self):
+        result={'domain':'example.test','selected':[{'ua':UA,'peak':50}],'crawlers':[]}
+        with patch.object(scope['sys'],'argv',['guard','--apply']),patch.object(os,'geteuid',return_value=0),patch.dict(scope,{
+                'detect_backend':lambda:'nginx','print_platform':lambda:None,'cpu':lambda:None,
+                'show_plan':lambda *a:None,'preflight':lambda *a:scope['fail']('test refusal'),
+                'state_setup':lambda:self.fail('must not change state')}):
+            with patch.dict(scope,{'inspect':lambda d:[]}): self.assertEqual(scope['main'](),3)
+            with patch.dict(scope,{'inspect':lambda d:[(100,result)]}): self.assertEqual(scope['main'](),5)
     def test_behavior_high_volume_single_source_without_5xx(self):
         rows=[]
         for m in range(-5,0):
@@ -123,15 +205,44 @@ class Tests(unittest.TestCase):
         self.assertEqual([x['route'] for x in got],['/forum.php'])
         self.assertEqual(got[0]['ips'],1); self.assertIsNone(got[0]['baseline_rpm'])
         self.assertFalse(scope['behavioral_candidates']([line('192.0.2.10',path='/forum.php')]*900,NOW))
+    def test_repeated_source_rule_and_measurement(self):
+        rows=[]
+        for minute in (-2,-1):
+            stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime((NOW//60+minute)*60))
+            for ip in ['192.0.2.1','2001:db8::1']:
+                rows.extend(line(ip,'client/%d'%i,'/news.php','503',stamp) for i in range(150))
+            rows.extend([line('192.0.2.2',path='/news.php',stamp=stamp)]*4)
+        rows.extend([line('192.0.2.3',path='/news.php',stamp=stamp)]*30)
+        profile=scope['behavioral_candidates'](rows,NOW,group_sources=True)[0]
+        self.assertEqual(profile['peers'],['192.0.2.1','2001:db8::1'])
+        self.assertEqual(profile['requests'],600)
+        self.assertEqual(scope['route_sample'](rows,NOW,'/news.php',peers=profile['peers'])['codes'],{'503':600})
+        self.assertNotIn('peers',scope['behavioral_candidates'](rows,NOW)[0])
+        with patch.dict(scope,{'POLICY':'rate'}):
+            targets=[('site.conf',('127.0.0.1',80))]
+            config=scope['behavior_config_files']('example.test',[profile],targets,[])[0][1]
+            self.assertIn(b'2001:db8::1 1;',config)
+            self.assertNotIn(b'192.0.2.2',config)
+            for peers in ([],['192.0.2.1'],['192.0.2.1']*2,['192.0.2.1','192.0.2.0/24'],['192.0.2.%d'%i for i in range(129)]):
+                with self.assertRaises(scope['GuardError']):
+                    scope['behavior_config_files']('example.test',[dict(profile,peers=peers)],targets,[])
+    def test_group_scope_never_falls_back(self):
+        args=['guard','--apply','--domain','example.test','--rate','5','--shared-sources']
+        with patch.object(scope['sys'],'argv',args),patch.object(os,'geteuid',return_value=0),patch.dict(scope,{
+                'inspect':lambda *a,**kw:[(300,{'domain':'example.test','selected':[{'kind':'route'}],'crawlers':[]})],
+                'detect_backend':lambda:'nginx','print_platform':lambda:None,
+                'preflight':lambda *a:self.fail('refuse before planning')}):
+            with self.assertRaisesRegex(scope['GuardError'],'No fallback'): scope['main']()
     def test_behavior_route_policy_live_nginx(self):
         if not pathlib.Path('/usr/sbin/nginx').exists(): self.skipTest('nginx missing')
-        for observe in (False,True):
+        for observe,extra,other_status in [(True,{},'200'),(False,{},'200'),
+                (False,{'shared_route':True},'429'),(False,{'peers':['127.0.0.1','127.0.0.3']},'200')]:
             with tempfile.TemporaryDirectory() as td:
                 p=pathlib.Path(td); (p/'www').mkdir()
                 for name in ('index.php','other.php','login.php'): (p/'www'/name).write_text('ok')
                 sock=socket.socket(); sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]; sock.close()
                 with patch.dict(scope,{'POLICY':'rate','RATE':1,'OBSERVE':observe}):
-                    files=scope['behavior_config_files']('example.test',[{'kind':'route','route':'/index.php'}],[(str(p/'snippet.conf'),('127.0.0.1',port))],[])
+                    files=scope['behavior_config_files']('example.test',[dict(extra,kind='route',route='/index.php')],[(str(p/'snippet.conf'),('127.0.0.1',port))],[])
                 (p/'map.conf').write_bytes(files[0][1]); (p/'snippet.conf').write_bytes(files[1][1])
                 loc=' location / { root '+td+'/www; } '
                 (p/'nginx.conf').write_text('pid '+td+'/nginx.pid; error_log '+td+'/error.log; events {} http { access_log off; include '+td+'/map.conf; server { listen 127.0.0.1:'+str(port)+'; server_name example.test; include '+td+'/snippet.conf; '+loc+' } server { listen 127.0.0.1:'+str(port)+'; server_name other.test; '+loc+' } }')
@@ -139,12 +250,15 @@ class Tests(unittest.TestCase):
                 subprocess.check_call(args+['-t']); proc=subprocess.Popen(args+['-g','daemon off; master_process off;'])
                 try:
                     time.sleep(.2)
-                    def req(host,path,ua):
-                        return subprocess.check_output(['curl','-q','--noproxy','*','-s','-o','/dev/null','-w','%{http_code}','-H','Host: '+host,'-A',ua,'http://127.0.0.1:%d%s'%(port,path)]).decode()
+                    def req(host,path,ua,source='127.0.0.1'):
+                        return subprocess.check_output(['curl','-q','--interface',source,'--noproxy','*','-s','-o','/dev/null','-w','%{http_code}','-H','Host: '+host,'-A',ua,'http://127.0.0.1:%d%s'%(port,path)]).decode()
                     codes=[req('example.test','/index.php?i='+str(i),'agent/'+str(i)) for i in range(12)]
                     if observe: self.assertEqual(set(codes),{'200'})
                     else: self.assertIn('429',codes)
                     self.assertIn('200',codes)
+                    self.assertEqual(req('example.test','/index.php','visitor','127.0.0.2'),other_status)
+                    if 'peers' in extra:
+                        self.assertEqual(req('example.test','/index.php','visitor','127.0.0.3'),'429')
                     self.assertEqual(req('example.test','/other.php','agent/1'),'200')
                     self.assertEqual(req('example.test','/login.php','agent/1'),'200')
                     self.assertEqual(req('example.test','/index.php?rest_route=/api','agent/1'),'200')
@@ -258,7 +372,7 @@ class Tests(unittest.TestCase):
             scope['SCAN_PARTIAL']=True
             return [(100,{'domain':'example.test','selected':[],'crawlers':[]})]
         with patch.object(scope['sys'],'argv',['guard','--apply']), patch.object(os,'geteuid',return_value=0), patch.dict(scope,{'inspect':incomplete,'print_platform':lambda:None,'detect_backend':lambda:'nginx','preflight':lambda *a:self.fail('incomplete scan must not plan'),'state_setup':lambda:self.fail('incomplete scan must not write')}):
-            scope['main']()
+            self.assertEqual(scope['main'](),4)
     def test_fastpanel_log_discovery(self):
         from types import SimpleNamespace
         a='/var/www/u/data/logs/example.test-frontend.access.log'
@@ -516,6 +630,7 @@ class Tests(unittest.TestCase):
         a=scope['analyze'](rows,NOW)
         self.assertEqual(len(a['selected']),6)
         self.assertEqual(sum(g['requests'] for g in a['selected']),900)
+    @unittest.skipUnless(os.geteuid()==0,'requires root-owned transaction files')
     def test_transaction_rollback(self):
         with tempfile.TemporaryDirectory() as td:
             p=pathlib.Path(td); target=str(p/'site_guard.conf'); global_path=str(p/'global_guard.conf'); manifest=str(p/'example.test.json')
