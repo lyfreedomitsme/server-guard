@@ -32,6 +32,7 @@ class Tests(unittest.TestCase):
         scope['validate_reload_command'](info('/bin/kill','-s HUP $MAINPID'),binary)
         for path,tail in [('/bin/sh','-c reboot'),(binary,'-s stop'),(binary,'-c /tmp/other.conf -s reload'),('/bin/kill','-9 $MAINPID')]:
             with self.assertRaises(scope['GuardError']): scope['validate_reload_command'](info(path,tail),binary)
+    @unittest.skipUnless(os.geteuid()==0,'requires root-owned transaction files')
     def test_failed_rollback_reload_keeps_removed_files_and_journal(self):
         import json
         with tempfile.TemporaryDirectory() as td:
@@ -44,6 +45,7 @@ class Tests(unittest.TestCase):
                 self.assertFalse(conf.exists()); self.assertTrue(journal.exists())
                 with patch.dict(scope,{'backend_reload':lambda b:None}): scope['rollback']('example.test')
                 self.assertFalse(conf.exists()); self.assertFalse(journal.exists())
+    @unittest.skipUnless(os.geteuid()==0,'requires root-owned transaction files')
     def test_partial_apply_write_failure_rolls_back(self):
         with tempfile.TemporaryDirectory() as td:
             p=pathlib.Path(td); one=str(p/'first.conf'); two=str(p/'second.conf'); journal=p/'example.test.json'
@@ -56,6 +58,215 @@ class Tests(unittest.TestCase):
             with patch.dict(scope,{'STATE':td,'trusted_dir':lambda p:None,'preflight':lambda *a:plan,'atomic_new':inject,'http_probe':lambda *a:'200 0.1','cpu':lambda:None,'backend_reload':lambda *a:self.fail('reload before all writes')}):
                 with self.assertRaises(OSError): scope['apply']('example.test',[{'ua':UA,'route':'/viewforum.php'}],[])
             self.assertFalse(os.path.exists(one)); self.assertFalse(os.path.exists(two)); self.assertFalse(journal.exists())
+    def test_busy_log_preserves_signature_cap_and_completed_minutes(self):
+        def rows(offset):
+            for minute in range(-5,1):
+                stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime((NOW//60+minute)*60))
+                for i in range(12000 if minute else offset*200):
+                    yield line('192.0.2.%d'%(1+i%100),'client/%d'%(i%80),'/index.php',stamp=stamp)
+        with tempfile.TemporaryDirectory() as td:
+            p=pathlib.Path(td)/'busy.log'
+            p.write_text('\n'.join(rows(55))+'\nunfinished')
+            now=NOW//60*60+55
+            def scan(lines,depth): return scope['behavioral_candidates'](lines,now,depth=depth)
+            basic,profiles,depth=scope['live_sample'](str(p),now,consume=scan)
+            self.assertEqual(len(basic),10000)
+            self.assertEqual(depth['lines'],71000)
+            self.assertEqual(depth['minutes'],5)
+            self.assertTrue(depth['extended'])
+            self.assertEqual(profiles[0]['requests'],60000)
+            self.assertEqual(profiles[0]['measurement']['requests'],60000)
+            self.assertEqual(scope['sample_file'](str(p)),basic)
+            with self.assertRaises(scope['ScanDeadline']):
+                scope['live_sample'](str(p),NOW,-1)
+    def test_streaming_1700_rps_preserves_control_traffic(self):
+        # 100 clients at 16/17 rps, a control at 5 rps and a separate catalog.
+        base=NOW//60*60
+        with tempfile.TemporaryDirectory() as td:
+            p=pathlib.Path(td)/'access.log'
+            with p.open('w') as f:
+                for sec in range(-120,0):
+                    stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime(base+sec))
+                    batch=[line('192.0.2.%d'%(1+i),'client/%d'%i,'/index.php',stamp=stamp)+'\n' for i in range(100)]
+                    f.writelines(batch*16+batch[:90])
+                    for path in ('/index.php','/catalog.php'):
+                        f.write((line('192.0.2.200','visitor',path,stamp=stamp)+'\n')*5)
+            def scan(lines,depth):
+                self.assertIs(iter(lines),lines)
+                return scope['behavioral_candidates'](lines,base,group_sources=True,depth=depth)
+            basic,profiles,depth=scope['live_sample'](str(p),base,consume=scan)
+            self.assertEqual(len(basic),10000)
+            self.assertEqual((depth['lines'],depth['minutes']),(204000,2))
+            self.assertEqual(len(profiles),1)
+            g=profiles[0]
+            self.assertFalse(g['early'])
+            self.assertEqual(len(g['peers']),100)
+            self.assertNotIn('192.0.2.200',g['peers'])
+            self.assertEqual(g['route_requests'],203400)
+            self.assertEqual(g['measurement']['codes'],{'200':202800})
+            self.assertEqual(g['requests'],202800)
+    def test_rapid_windows_at_arbitrary_seconds(self):
+        for offset in (0,1,14,30,59):
+            now=NOW//60*60+offset
+            rows=[]
+            for sec in range(-15,0):
+                stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime(now+sec))
+                rows.extend([line('192.0.2.1',path='/news.php',stamp=stamp)]*60)
+                rows.extend([line('192.0.2.2',path='/news.php',stamp=stamp)]*40)
+                rows.extend([line('192.0.2.3',path='/news.php',stamp=stamp)]*5)
+            diag={}
+            g=scope['behavioral_candidates'](rows,now,diagnostics=diag,group_sources=True)[0]
+            self.assertTrue(g['early'])
+            self.assertEqual(diag['rapid'],['/news.php'])
+            self.assertEqual(g['peers'],['192.0.2.1','192.0.2.2'])
+            self.assertNotIn('measurement',g)
+            self.assertEqual(g['peak'],500)
+            self.assertEqual(g['requests'],1500)
+    def test_short_burst_protected_paths_and_future_do_not_trigger_rapid(self):
+        now=NOW//60*60+35
+        for path,seconds in [('/news.php',[-1]),('/news.php',[-14,-9,-4]),
+                             ('/news.php',range(15)),('/login.php',range(-15,0)),
+                             ('/news.php?token=hidden',range(-15,0))]:
+            rows=[]
+            for sec in seconds:
+                stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime(now+sec))
+                rows.extend([line('192.0.2.10',path=path,stamp=stamp)]*500)
+            self.assertFalse(scope['behavioral_candidates'](rows,now))
+    def test_rapid_cannot_enforce_or_widen(self):
+        result={'domain':'example.test','selected':[dict(kind='route',early=True,route='/news.php')],'crawlers':[]}
+        argv=['guard','--apply','--domain','example.test','--rate','5']
+        with patch.object(os,'geteuid',return_value=0),patch.dict(scope,{
+                'inspect':lambda *a,**kw:[(300,result)],'detect_backend':lambda:'nginx','print_platform':lambda:None,
+                'preflight':lambda *a:self.fail('early enforcement must stop before planning'),
+                'state_setup':lambda:self.fail('must not write')}):
+            with patch.object(scope['sys'],'argv',argv): self.assertEqual(scope['main'](),5)
+            for flag in ('--yes','--shared-route'):
+                with patch.object(scope['sys'],'argv',argv+[flag]),self.assertRaises(scope['GuardError']): scope['main']()
+    def test_slow_repeaters_never_form_shared_group(self):
+        rows=[]
+        for minute in (-2,-1):
+            for sec in range(20):
+                stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime((NOW//60+minute)*60+sec))
+                for i in range(24):
+                    rows.extend([line('192.0.2.%d'%(i+1),'ua/%d'%i,'/news.php',stamp=stamp)]*5)
+        g=scope['behavioral_candidates'](rows,NOW,group_sources=True)[0]
+        self.assertNotIn('peers',g)
+    def test_stream_resource_ceiling_never_allows_partial_rule(self):
+        with patch.dict(scope,{'ROUTE_MAX_KEYS':5}):
+            stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime(NOW-60))
+            with self.assertRaises(scope['RouteCapacity']):
+                scope['behavioral_candidates']([line('192.0.2.%d'%i,path='/news.php',stamp=stamp) for i in range(1,8)],NOW)
+    def test_cpu_capacity_and_pressure(self):
+        def files(path,*args):
+            if path=='/proc/self/cgroup': return io.StringIO('0::/parent/leaf\n')
+            if path=='/sys/fs/cgroup/parent/cpu.max': return io.StringIO('150000 100000')
+            if path=='/sys/fs/cgroup/parent/leaf/cpu.max': return io.StringIO('max 100000')
+            raise OSError()
+        with patch('builtins.open',files),patch.object(os,'sched_getaffinity',return_value=set(range(4))),patch.object(os,'getloadavg',return_value=(3,2,1)):
+            self.assertEqual(scope['available_cpus'](),1.5)
+            with patch('sys.stdout',new_callable=io.StringIO) as out:
+                scope['load_report']()
+                self.assertIn('LOAD_PER_CPU=2.00',out.getvalue())
+        with patch('builtins.open',side_effect=OSError()),patch.object(os,'sched_getaffinity',return_value={1}):
+            self.assertEqual(scope['available_cpus'](),1)
+    def test_extended_limits_and_long_partial_records(self):
+        with tempfile.TemporaryDirectory() as td:
+            p=pathlib.Path(td)/'access.log'
+            p.write_bytes(b'old\n'+b'a'*300000+b'\nnew\n'+b'b'*300000)
+            self.assertEqual(scope['sample_file'](str(p)),['old','new'])
+            p.write_bytes(b'one\ntwo\nthree\nfour\nfive\n')
+            with patch.dict(scope,{'MAX_LINES':2,'ROUTE_MAX_LINES':4}):
+                basic,extended,depth=scope['live_sample'](str(p),NOW,consume=lambda rows,d:list(rows)[::-1])
+                self.assertEqual(basic,['four','five'])
+                self.assertEqual(extended,['two','three','four','five'])
+                self.assertTrue(depth['limited'])
+            with patch.dict(scope,{'MAX_BYTES':12,'ROUTE_MAX_BYTES':18}):
+                basic,extended,depth=scope['live_sample'](str(p),NOW,consume=lambda rows,d:list(rows)[::-1])
+                self.assertEqual(basic,['four','five'])
+                self.assertEqual(extended,['three','four','five'])
+                self.assertLessEqual(depth['bytes'],18)
+    def test_multi_route_is_diagnostic_only(self):
+        rows=[]
+        for minute in range(-5,0):
+            stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime((NOW//60+minute)*60))
+            rows.extend(line('192.0.2.1',path='/item%d.php'%(i%10),stamp=stamp) for i in range(300))
+        diagnostics={}
+        self.assertEqual(scope['behavioral_candidates'](rows,NOW,diagnostics=diagnostics),[])
+        self.assertEqual(diagnostics['multi'],(10,1500))
+    def test_route_default_and_panel_bucket(self):
+        with patch.dict(scope,{'POLICY':'rate'}):
+            targets=[('/etc/nginx/site.d/example.test/rule.conf',('127.0.0.1',80))]
+            for extra,expected in [({},b'$binary_remote_addr;'),({'shared_route':True},b'flood;'),({'peer':'192.0.2.1'},b'flood;')]:
+                rule=dict(extra,kind='route',route='/index.php')
+                normal=scope['behavior_config_files']('example.test',[rule],targets,[])[0][1]
+                panel=scope['fastpanel_config_files']('example.test',[rule],targets,[])[0][1]
+                self.assertIn(expected,normal)
+                self.assertIn(normal,panel)
+                self.assertIn(b'limit_req zone=',panel)
+                self.assertIn(b'$server_name:$host:',panel)
+                self.assertIn(b'default "";',panel)
+            with self.assertRaises(scope['GuardError']):
+                scope['behavior_config_files']('example.test',[dict(rule,shared_route=True)],targets,[])
+    def test_explicit_route_matches_measurement_and_never_falls_back(self):
+        paths=[dict(kind='route',route=p,measurement={'requests':n},early=False,requests=n)
+               for p,n in [('/catalog.php',7000),('/index.php',2000)]]
+        data={'domain':'example.test','selected':paths[:1],'behavior':paths,
+              'measurement':paths[0]['measurement'],'crawlers':[]}
+        plans=[]
+        args=['guard','--dry-run','--domain','example.test','--rate','2']
+        with patch.dict(scope,{'inspect':lambda d:[(7000,data)],'detect_backend':lambda:'nginx',
+                'print_platform':lambda:None,'preflight':lambda *a:('digest',[],[]),
+                'show_plan':lambda result,*a:plans.append(result),'state_setup':lambda:self.fail('write')}):
+            for extra in [[],['--route','/other.php']]:
+                with patch.object(scope['sys'],'argv',args+extra): self.assertEqual(scope['main'](),3)
+            self.assertFalse(plans)
+            with patch.object(scope['sys'],'argv',args+['--route','/index.php']):
+                self.assertIsNone(scope['main']())
+                self.assertEqual(plans[0]['selected'],paths[1:])
+                self.assertEqual(plans[0]['measurement'],{'requests':2000})
+                data['selected']=[{'ua':'other'}]
+                self.assertEqual(scope['main'](),3)
+                self.assertEqual(len(plans),1)
+    def test_route_selector_scope(self):
+        for extra in [['--route','/login.php'],['--route','/index.php?t=1'],
+                      ['--route','/index.php','--yes'],['--route','/index.php','--php-only']]:
+            with patch.object(scope['sys'],'argv',['guard','--apply','--domain','example.test']+extra),self.assertRaises(SystemExit) as exc:
+                scope['main']()
+            self.assertEqual(exc.exception.code,2)
+    def test_menu_multiple_routes(self):
+        routes=[dict(kind='route',route=p,requests=500,early=early)
+                for p,early in [('/catalog.php',False),('/index.php',True)]]
+        data={'domain':'example.test','selected':routes[:1],'behavior':routes,'measurement':{'requests':500},'crawlers':[]}
+        with patch.dict(scope,{'managed_profiles':lambda d:[],'POLICY':'rate','BACKEND':'nginx','tty_choice':lambda p:''}):
+            self.assertIsNone(scope['interactive_menu']('',[(500,data)],True,'1'))
+            scope['tty_choice']=lambda p:'2'
+            got=scope['interactive_menu']('',[(500,data)],True,'1')
+            self.assertEqual(got['selected'],routes[1:])
+            self.assertIsNone(got['measurement'])
+            self.assertTrue(scope['OBSERVE'])
+    def test_shared_route_requires_explicit_choice(self):
+        args=['guard','--apply','--domain','example.test','--rate','5','--shared-route']
+        for argv in [args+['--yes'],args[:4]+args[6:],args+['--proxy-ip','192.0.2.1'],args+['--allow','192.0.2.1'],args[:2]+args[4:]]:
+            with patch.object(scope['sys'],'argv',argv),self.assertRaises(SystemExit) as exc: scope['main']()
+            self.assertEqual(exc.exception.code,2)
+        profile={'kind':'route','route':'/index.php'}
+        result={'domain':'example.test','selected':[profile],'crawlers':[]}
+        with patch.object(scope['sys'],'argv',args),patch.object(os,'geteuid',return_value=0),patch.dict(scope,{
+                'inspect':lambda d:[(100,result)],'detect_backend':lambda:'nginx','print_platform':lambda:None,
+                'preflight':lambda *a:('digest',[],[]),'show_plan':lambda *a:None,'tty_choice':lambda p:'y',
+                'confirm':lambda:self.fail('ordinary Y is insufficient'),'state_setup':lambda:self.fail('write')}):
+            self.assertEqual(scope['main'](),6)
+            self.assertTrue(profile['shared_route'])
+            profile['peer']='192.0.2.1'
+            with self.assertRaises(scope['GuardError']): scope['main']()
+    def test_apply_cli_status(self):
+        result={'domain':'example.test','selected':[{'ua':UA,'peak':50}],'crawlers':[]}
+        with patch.object(scope['sys'],'argv',['guard','--apply']),patch.object(os,'geteuid',return_value=0),patch.dict(scope,{
+                'detect_backend':lambda:'nginx','print_platform':lambda:None,'cpu':lambda:None,
+                'show_plan':lambda *a:None,'preflight':lambda *a:scope['fail']('test refusal'),
+                'state_setup':lambda:self.fail('must not change state')}):
+            with patch.dict(scope,{'inspect':lambda d:[]}): self.assertEqual(scope['main'](),3)
+            with patch.dict(scope,{'inspect':lambda d:[(100,result)]}): self.assertEqual(scope['main'](),5)
     def test_behavior_high_volume_single_source_without_5xx(self):
         rows=[]
         for m in range(-5,0):
@@ -123,15 +334,46 @@ class Tests(unittest.TestCase):
         self.assertEqual([x['route'] for x in got],['/forum.php'])
         self.assertEqual(got[0]['ips'],1); self.assertIsNone(got[0]['baseline_rpm'])
         self.assertFalse(scope['behavioral_candidates']([line('192.0.2.10',path='/forum.php')]*900,NOW))
+    def test_repeated_source_rule_and_measurement(self):
+        rows=[]
+        for minute in (-2,-1):
+            stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime((NOW//60+minute)*60))
+            for offset in (0,5,10):
+                stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime((NOW//60+minute)*60+offset))
+                for ip in ['192.0.2.1','2001:db8::1']:
+                    rows.extend(line(ip,'client/%d'%i,'/news.php','503',stamp) for i in range(50))
+            rows.extend([line('192.0.2.2',path='/news.php',stamp=stamp)]*4)
+        rows.extend([line('192.0.2.3',path='/news.php',stamp=stamp)]*30)
+        profile=scope['behavioral_candidates'](rows,NOW,group_sources=True)[0]
+        self.assertEqual(profile['peers'],['192.0.2.1','2001:db8::1'])
+        self.assertEqual(profile['requests'],600)
+        self.assertEqual(scope['route_sample'](rows,NOW,'/news.php',peers=profile['peers'])['codes'],{'503':600})
+        self.assertNotIn('peers',scope['behavioral_candidates'](rows,NOW)[0])
+        with patch.dict(scope,{'POLICY':'rate'}):
+            targets=[('site.conf',('127.0.0.1',80))]
+            config=scope['behavior_config_files']('example.test',[profile],targets,[])[0][1]
+            self.assertIn(b'2001:db8::1 1;',config)
+            self.assertNotIn(b'192.0.2.2',config)
+            for peers in ([],['192.0.2.1'],['192.0.2.1']*2,['192.0.2.1','192.0.2.0/24'],['192.0.2.%d'%i for i in range(129)]):
+                with self.assertRaises(scope['GuardError']):
+                    scope['behavior_config_files']('example.test',[dict(profile,peers=peers)],targets,[])
+    def test_group_scope_never_falls_back(self):
+        args=['guard','--apply','--domain','example.test','--rate','5','--shared-sources']
+        with patch.object(scope['sys'],'argv',args),patch.object(os,'geteuid',return_value=0),patch.dict(scope,{
+                'inspect':lambda *a,**kw:[(300,{'domain':'example.test','selected':[{'kind':'route'}],'crawlers':[]})],
+                'detect_backend':lambda:'nginx','print_platform':lambda:None,
+                'preflight':lambda *a:self.fail('refuse before planning')}):
+            with self.assertRaisesRegex(scope['GuardError'],'No fallback'): scope['main']()
     def test_behavior_route_policy_live_nginx(self):
         if not pathlib.Path('/usr/sbin/nginx').exists(): self.skipTest('nginx missing')
-        for observe in (False,True):
+        for observe,extra,other_status in [(True,{},'200'),(False,{},'200'),
+                (False,{'shared_route':True},'429'),(False,{'peers':['127.0.0.1','127.0.0.3']},'200')]:
             with tempfile.TemporaryDirectory() as td:
                 p=pathlib.Path(td); (p/'www').mkdir()
                 for name in ('index.php','other.php','login.php'): (p/'www'/name).write_text('ok')
                 sock=socket.socket(); sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]; sock.close()
                 with patch.dict(scope,{'POLICY':'rate','RATE':1,'OBSERVE':observe}):
-                    files=scope['behavior_config_files']('example.test',[{'kind':'route','route':'/index.php'}],[(str(p/'snippet.conf'),('127.0.0.1',port))],[])
+                    files=scope['behavior_config_files']('example.test',[dict(extra,kind='route',route='/index.php')],[(str(p/'snippet.conf'),('127.0.0.1',port))],[])
                 (p/'map.conf').write_bytes(files[0][1]); (p/'snippet.conf').write_bytes(files[1][1])
                 loc=' location / { root '+td+'/www; } '
                 (p/'nginx.conf').write_text('pid '+td+'/nginx.pid; error_log '+td+'/error.log; events {} http { access_log off; include '+td+'/map.conf; server { listen 127.0.0.1:'+str(port)+'; server_name example.test; include '+td+'/snippet.conf; '+loc+' } server { listen 127.0.0.1:'+str(port)+'; server_name other.test; '+loc+' } }')
@@ -139,12 +381,15 @@ class Tests(unittest.TestCase):
                 subprocess.check_call(args+['-t']); proc=subprocess.Popen(args+['-g','daemon off; master_process off;'])
                 try:
                     time.sleep(.2)
-                    def req(host,path,ua):
-                        return subprocess.check_output(['curl','-q','--noproxy','*','-s','-o','/dev/null','-w','%{http_code}','-H','Host: '+host,'-A',ua,'http://127.0.0.1:%d%s'%(port,path)]).decode()
+                    def req(host,path,ua,source='127.0.0.1'):
+                        return subprocess.check_output(['curl','-q','--interface',source,'--noproxy','*','-s','-o','/dev/null','-w','%{http_code}','-H','Host: '+host,'-A',ua,'http://127.0.0.1:%d%s'%(port,path)]).decode()
                     codes=[req('example.test','/index.php?i='+str(i),'agent/'+str(i)) for i in range(12)]
                     if observe: self.assertEqual(set(codes),{'200'})
                     else: self.assertIn('429',codes)
                     self.assertIn('200',codes)
+                    self.assertEqual(req('example.test','/index.php','visitor','127.0.0.2'),other_status)
+                    if 'peers' in extra:
+                        self.assertEqual(req('example.test','/index.php','visitor','127.0.0.3'),'429')
                     self.assertEqual(req('example.test','/other.php','agent/1'),'200')
                     self.assertEqual(req('example.test','/login.php','agent/1'),'200')
                     self.assertEqual(req('example.test','/index.php?rest_route=/api','agent/1'),'200')
@@ -258,7 +503,7 @@ class Tests(unittest.TestCase):
             scope['SCAN_PARTIAL']=True
             return [(100,{'domain':'example.test','selected':[],'crawlers':[]})]
         with patch.object(scope['sys'],'argv',['guard','--apply']), patch.object(os,'geteuid',return_value=0), patch.dict(scope,{'inspect':incomplete,'print_platform':lambda:None,'detect_backend':lambda:'nginx','preflight':lambda *a:self.fail('incomplete scan must not plan'),'state_setup':lambda:self.fail('incomplete scan must not write')}):
-            scope['main']()
+            self.assertEqual(scope['main'](),4)
     def test_fastpanel_log_discovery(self):
         from types import SimpleNamespace
         a='/var/www/u/data/logs/example.test-frontend.access.log'
@@ -516,6 +761,7 @@ class Tests(unittest.TestCase):
         a=scope['analyze'](rows,NOW)
         self.assertEqual(len(a['selected']),6)
         self.assertEqual(sum(g['requests'] for g in a['selected']),900)
+    @unittest.skipUnless(os.geteuid()==0,'requires root-owned transaction files')
     def test_transaction_rollback(self):
         with tempfile.TemporaryDirectory() as td:
             p=pathlib.Path(td); target=str(p/'site_guard.conf'); global_path=str(p/'global_guard.conf'); manifest=str(p/'example.test.json')
