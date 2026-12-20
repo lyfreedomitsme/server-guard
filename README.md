@@ -1,5 +1,9 @@
 # Server Guard 0.18.0 — анализ HTTP-нагрузки и лимиты Nginx по источникам
 
+**[Первый запуск на сервере](DEPLOY.md)** · [План доработок](ROADMAP.md) · [Результаты испытаний](TEST_RESULTS.txt)
+
+Для первого запуска скачайте и проверьте закреплённую версию по инструкции выше. Из каталога проверенной копии выполните `bash server_guard.sh --dry-run --backend nginx --domain example.com`, заменив домен. Для меню запустите `bash server_guard.sh`. Наблюдение с `--apply --observe` меняет конфигурацию Nginx и выполняет reload. Для периодических отчётов без установки правил используйте `--monitor --interval 60`.
+
 Выберите режим после просмотра плана. Обновление скрипта не меняет ранее установленные правила. Чтобы сменить режим, снимите старый профиль через `--rollback DOMAIN`, затем проверьте новый план. Перед запуском с правами root проверьте исходники и контрольную сумму по доверенному каналу, см. [SECURITY.md](SECURITY.md).
 
 ## Какой лимит применяется
@@ -86,6 +90,8 @@ bash server_guard.sh --apply --domain example.test --shared-sources --rate 5
 
 ## Предыдущие версии
 
+Ниже приведены исторические описания. Пункты меню и условия применения могли измениться. Для актуального порядка действий используйте [инструкцию для 0.18.0](DEPLOY.md). Примеры ниже предполагают запуск из каталога с проверенной локальной копией скрипта.
+
 # Server Guard 0.16.0 — hardened transactions and extended benchmark
 
 Includes the 0.15 safety milestone and 0.16 test milestone in one release: signals during atomic apply writes are deferred, then trigger cleanup rather than silently ignored; partial write and failed rollback reload tests; strict conventional nginx ExecReload validation (custom service actions refused); ambiguous relative wildcard includes refused. The localhost benchmark now also checks 20 benign same-endpoint requests from another source alongside the flood, for a narrow peer policy. A shared route policy cannot distinguish legitimate requests with the same signature, route or source; choose observation and review. See RELEASE_GATES.md for stable v1.0 requirements. No real panel installations or competitor benchmark are claimed. No external traffic or service changes on production systems.
@@ -109,7 +115,7 @@ No installed agent, package changes, SSH or firewall changes. The main 1/2/3/0 m
 Одна команда, без установки агента и пакетов:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-guard/main/server_guard.sh | bash
+bash server_guard.sh
 ```
 
 Сначала показывается меню, без сканирования:
@@ -138,8 +144,7 @@ Default remains a bounded HTTP scan after choosing menu 1. Menu 2 adds optional 
 ## Запуск без параметров
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-guard/main/server_guard.sh -o /root/server_guard.sh
-bash -n /root/server_guard.sh && bash /root/server_guard.sh
+bash -n server_guard.sh && bash server_guard.sh
 ```
 
 По умолчанию анализирует свежие доменные логи за 5 минут с мягким бюджетом 20 секунд, затем показывает CPU, кандидатов и меню. Ввод через /dev/tty; Enter, EOF или 0 не вносят изменений. 1 — выбрать сайт и установить защиту, 2 — снять только управляемый профиль, 3 — наблюдение, 4 — анализ известного обратного прокси (подтвердить адрес и выбрать режим). Применение и снятие требуют дополнительного Y/N. Защита уже установленных доменов не перезаписывается. Если анализ неполный, установка недоступна, но снятие остается доступным. Для немедленного снятия используйте `--rollback DOMAIN`, без сканирования. `--deep-scan` включает более затратный исторический анализ. Для автоматизации сохранены прежние CLI-флаги.
@@ -174,7 +179,7 @@ For expiry use the existing `--ttl` with the matching installed expiry worker or
 ### Обычный запуск / меню управления защитой
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-guard/main/server_guard.sh | bash
+bash server_guard.sh
 ```
 
 Автоматический анализ всех обнаруженных свежих доменных логов (до 40), включая обычные PHP-сайты, ЧПУ WordPress и публичные URL других CMS. Краткий отчёт на русском, затем при наличии подходящей группы — выбор домена, точный план и подтверждение [y/N]. Enter = нет. При повторном запуске от root с существующими профилями доступно меню снятия защиты.
@@ -182,31 +187,31 @@ curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-guard/main/se
 ### Только диагностика (без изменений)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-guard/main/server_guard.sh | bash -s -- --dry-run
+bash server_guard.sh --dry-run
 ```
 
 ### Один конкретный сайт (замените example.com на свой домен)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-guard/main/server_guard.sh | bash -s -- --dry-run --domain example.com
+bash server_guard.sh --dry-run --domain example.com
 ```
 
 ### Список установленных профилей
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-guard/main/server_guard.sh | bash -s -- --list
+bash server_guard.sh --list
 ```
 
 ### Снять защиту с домена (явный откат, без дополнительного вопроса)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-guard/main/server_guard.sh | bash -s -- --rollback example.com
+bash server_guard.sh --rollback example.com
 ```
 
 ### Мониторинг без автоматического применения правил
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-guard/main/server_guard.sh | bash -s -- --monitor --interval 60
+bash server_guard.sh --monitor --interval 60
 ```
 
 Для контролируемого применения от root скачайте и проверьте скрипт из доверенного коммита, а не запускайте непроверенную сетевую выдачу. В репозитории есть SHA256SUMS; контрольная сумма проверяет совпадение файла, а не подпись автора.
@@ -234,7 +239,7 @@ bash server_guard.sh --domain example.com --log /absolute/path/access.log --dry-
 Одна обычная команда проверяет все обнаруженные сайты независимо от CMS. Маркеры wp-admin/wp-content/wp-json и др. служат подсказкой WordPress, а не доказательством установленного CMS. Generic public routes применяет ту же осторожную эвристику к остальным сайтам. Проверяются точные Chrome/Firefox/Safari/другие допустимые браузерные UA, известные краулеры, частота запросов, концентрация IP/URL, 404/5xx, всплески методов и служебные маршруты, пустые/необычные UA и разнообразие UA. Последние признаки диагностические: без безопасной точки ограничения скрипт не банит IP, прокси, API, POST или весь сайт. Высокая частота/ошибки сами по себе не доказывают атаку. При нескольких текущих кандидатах выбирается один домен; каждый план подтверждается отдельно. Из-за возможного наследования существующих limit_req многодоменное автоматическое применение остаётся консервативно ограниченным.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-guard/main/server_guard.sh | bash -s -- --dry-run --verbose
+bash server_guard.sh --dry-run --verbose
 ```
 
 Без `--verbose` вывод краткий, с ним сохраняются технические UA_EVIDENCE, HTTP_STATUS, WP_ROUTES и прочие детали. Исторический режим по-прежнему выводит подробные данные; sar теперь вызывается отдельно для CPU, RAM и load, с контекстом до 15 минут перед интервалом. Список CMS не исчерпывающий; это анализ HTTP access-логов, не универсальная DDoS-защита и не доказательство отсутствия флуда.
