@@ -1,3 +1,27 @@
+0.19.0 — read-only diagnostics
+
+Debian 13 with Nginx 1.26.3, Apache 2.4.72 and Python 3.13.5. The root
+suite passed all 92 tests, including the 0.18 transaction checks and nine
+new doctor tests. Standard detector and loopback Nginx benchmarks passed.
+Python 2.7.18 also produced the doctor JSON report in a disposable image
+with the interpreter linked into the script's fixed search path.
+
+- Deterministic 60-second synthetic log at 1,700 rps. All 102,000 records
+  were counted and the 1 ms upstream p95 matched the fixture.
+- Two live-clock CLI runs on synthetic log files, 62 s apart. First run
+  took 1.73 s including CPU sampling. It found 100,300 requests, the
+  second found 5,900. The reported difference was -94,400. These frozen
+  files ended before the scans. Window boundaries do not prove continuity.
+- Local Nginx + PHP-FPM in an offline container. Combined log with rt and
+  urt, 63 requests, JSON baseline and a later private comparison. Process
+  groups and timing samples were detected. The shareable report omitted
+  the test domain, path, client IP and query token. No HTTP delta for the
+  short baseline. Nginx configuration dumps matched before and after, and
+  the Server Guard state directory was absent at the end.
+- The doctor does not connect to a database. Service estimates use sampled
+  process counters. Real panels, systemd integration and application-specific
+  capacity still require independent checks.
+
 0.18.0 — local pre-release checks
 
 83 tests passed as root in a disposable Debian 13 container with Python 3.13.5,
