@@ -11,6 +11,45 @@ STAMP=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime(NOW))
 def line(ip, ua=UA,path='/viewforum.php?token=hidden',status='200',stamp=STAMP):
     return '%s - - [%s] "GET %s HTTP/1.1" %s 100 "-" "%s"'%(ip,stamp,path,status,ua)
 class Tests(unittest.TestCase):
+    def test_guide_safe_modes(self):
+        for value,expected in [('1','3'),('2','1'),('',None),('y',None)]:
+            with patch.dict(scope,tty_choice=lambda _:value):
+                self.assertEqual(scope['guide_action']([1]),expected)
+        with patch.dict(scope,SCAN_PARTIAL=True):
+            self.assertIsNone(scope['guide_action']([1]))
+        self.assertIsNone(scope['guide_action']([]))
+
+    def test_guide_domain_gate(self):
+        site=dict(domain='demo.test',requests=100,http_5xx=0,logged_ips=5,top_ip_requests=40,
+                  source='frontend',boundaries=True,top_paths=[])
+        report=dict(metrics={},services={'php':dict(new_seen=1),'apache':dict(new_seen=2),'mysql':dict(cpu_pct=3)},
+                    coverage=dict(recognized=1,selected=1,omitted=0),partial=False)
+        for changes,decision,expected in [({},'y','demo.test'),({},'',None),({'logged_ips':1},'y',None),
+                ({'top_ip_requests':90},'y',None),({'source':'backend'},'y',None),
+                ({'unparsed':1},'y',None),({'boundaries':False},'y',None),({'domain':None},'y',None)]:
+            answers=iter(['1',decision])
+            with patch.dict(scope,tty_choice=lambda _:next(answers)):
+                self.assertEqual(scope['guide_select'](dict(report,sites=[dict(site,**changes)])),expected)
+
+    def test_guide_integration(self):
+        for choice,observe in [('1',True),('2',False),('',None)]:
+            answers=iter(['4',choice])
+            calls=[]
+            candidate=dict(domain='demo.test',selected=[dict(name='test')],crawlers=[])
+            with patch.object(scope['sys'],'argv',['guard']),patch.object(os,'geteuid',return_value=0),patch.dict(scope,
+                    tty_choice=lambda _:next(answers),guide_select=lambda r:'demo.test',doctor_main=lambda *a,**kw:{},
+                    inspect=lambda d:[(100,candidate)],print_platform=lambda:None,cpu=lambda:None,
+                    managed_profiles=lambda d:[],preflight=lambda *a:calls.append(scope['OBSERVE']),
+                    show_plan=lambda *a:None,confirm=lambda:False,apply=lambda *a,**kw:self.fail('unexpected apply')):
+                scope['main']()
+                self.assertEqual(calls,[] if observe is None else [observe])
+
+    def test_doctor_system_and_tasks(self):
+        a=dict(time=1,procs={},truncated=False,missed=0,cpu=[0]*8,tasks=200)
+        b=dict(a,time=5,cpu=[20,0,45,35,0,0,0,0],tasks=503)
+        m=scope['doctor_resources'](a,b,False)['metrics']
+        self.assertEqual(m['tasks_s'],75.75)
+        self.assertEqual(m['cpu_system_pct'],45.0)
     def setUp(self):
         scope.update(BACKEND='nginx',POLICY='block',RATE=5,ALLOW=[],TTL=0,EXTRA_INCLUDE=None,EXTRA_LOG=None,VERIFY_DNS=False,CF_CHECK=False,EXTERNAL_EXPIRY=False,WORDPRESS=False,OBSERVE=False,HISTORY=None,AUTO_SCAN=False,VERBOSE=True,PROXY_IP=None,QUICK=False,SCAN_SECONDS=20,SCAN_PARTIAL=False,MENU_HINTS=[])
     def test_fastpanel_39_sites_37_aliases(self):
