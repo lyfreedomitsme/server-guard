@@ -40,3 +40,7 @@ with tempfile.NamedTemporaryFile() as log:
     assert group['peers']==['192.0.2.1','192.0.2.2']
     assert group['measurement']['requests']==640
 print('PASS: extended route sample and repeated source group')
+doctor=scope['doctor_http']([lines[0]+' rt=0.010 urt=0.009'],now+1,None,False,{})
+assert doctor['requests']==1 and doctor['rt_p95_ms']==10 and doctor['urt_p95_ms']==9
+assert '192.0.2.' not in str(doctor) and 'hidden' not in str(doctor)
+print('PASS: doctor timing and redaction')

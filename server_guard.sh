@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Server Guard 0.18.0 — Linux / Bash 4.2+ / Python 2.7 or 3
+# Server Guard 0.19.0 — Linux / Bash 4.2+ / Python 2.7 or 3
 set -o pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C PYTHONIOENCODING=utf-8
 cd / || exit 1
@@ -13,7 +13,7 @@ exec /usr/bin/env -i PATH="$PATH" LC_ALL=C PYTHONIOENCODING=utf-8 "$PY" -s -B - 
 from __future__ import print_function
 import argparse, calendar, collections, datetime, errno, fcntl, glob, hashlib
 import json, os, re, stat, subprocess, sys, tempfile, time, socket, fnmatch, signal, contextlib, select
-VERSION = '0.18.0'
+VERSION = '0.19.0'
 BACKEND = 'nginx'
 POLICY = 'block'
 RATE = 5
@@ -205,10 +205,12 @@ class RouteCapacity(Exception): pass
 def check_budget(deadline):
     if deadline is not None and monotonic_now()>=deadline: raise ScanDeadline()
 
-def tail_records(f,now,deadline,basic,depth):
+def tail_records(f,now,deadline,basic,depth,since=None,cap=None):
     """Newest first, one descriptor and one fixed EOF, including during rotation."""
     end=os.fstat(f.fileno()).st_size
     pos=end; carry=b''; pending=True; count=0
+    line_cap,byte_cap=cap or (ROUTE_MAX_LINES,ROUTE_MAX_BYTES)
+    if since is None and now is not None: since=now//60*60-WINDOW
     extended=False
     floor=max(0,end-MAX_BYTES)
     while pos:
@@ -225,23 +227,23 @@ def tail_records(f,now,deadline,basic,depth):
         carry=parts.pop(0)[:MAX_LOG_LINE+1] if pos and parts else b''
         for raw in reversed(parts):
             if count==MAX_LINES and not extended:
-                if now is None or depth.get('first',now)<now//60*60-WINDOW: break
+                if now is None or depth.get('first',now)<since: break
                 extended=True
-            if count>=ROUTE_MAX_LINES: break
+            if count>=line_cap: break
             count+=1
             if count%512==0: check_budget(deadline)
             if not 0<len(raw)<=MAX_LOG_LINE: continue
             line=decode(raw)
             if not extended: basic.append(line)
             yield line
-        if not pos or count>=ROUTE_MAX_LINES: break
+        if not pos or count>=line_cap: break
         if count>=MAX_LINES or pos==floor:
-            if now is None or depth.get('first',now)<now//60*60-WINDOW: break
-            if pos<=max(0,end-ROUTE_MAX_BYTES): break
+            if now is None or depth.get('first',now)<since: break
+            if pos<=max(0,end-byte_cap): break
             extended=True
-            floor=max(0,end-ROUTE_MAX_BYTES)
+            floor=max(0,end-byte_cap)
     depth.update(lines=count,bytes=end-pos,extended=extended,
-                 limited=bool(pos or count>=ROUTE_MAX_LINES))
+                 limited=bool(pos or count>=line_cap))
 
 def live_sample(path,now=None,deadline=None,consume=None):
     basic=[]; depth={}
@@ -605,7 +607,7 @@ def analyze(lines, now):
         if total>=300 and len(agent_counts)*2>=total: signals.append('HIGH_UA_VARIETY: %d distinct UA for %d requests (review possible rotation)'%(len(agent_counts),total))
     return {'signals':signals,'wp_hint':wp_hint,'wp_routes':dict(wp_routes),'profiles':profiles[:12],'minutes':minutes,'total':total,'dynamic':dynamic,'rejected':rejected,'codes':dict(codes),'selected':selected[:12],'crawlers':crawlers,'search_ips':search_ips.most_common(SEARCH_LIMIT),'hot_ips':hot_ips.most_common(8),'methods':dict(methods),'top_routes':all_routes.most_common(5),'peak_rpm':max([n for _,n,_ in minutes] or [0])}
 
-def discover_logs(domain, now):
+def discover_logs(domain, now, quiet=False):
     patterns=['/var/log/httpd/domains/*.log','/var/log/apache2/domains/*.log','/var/log/nginx/domains/*.log','/var/www/httpd-logs/*.access.log','/www/wwwlogs/*.log','/var/www/*/data/logs/*.access.log','/var/www/*/data/logs/*.log','/var/log/nginx/*.access.log','/var/log/nginx/*.log','/var/log/apache2/*.access.log','/var/log/httpd/*.access.log','/www/server/panel/vhost/logs/*.log','/var/log/fastpanel2/*.log','/var/log/fastpanel2-sites/*/*.access.log']
     found={}
     if EXTRA_LOG:
@@ -632,7 +634,7 @@ def discover_logs(domain, now):
                 item=(rank,st.st_mtime,p)
                 if name not in found or item>found[name]: found[name]=item
             except OSError: continue
-    if len(found)>MAX_FILES: print('WARNING: %d discovered domains; only %d freshest logs scanned; use --domain for others'%(len(found),MAX_FILES))
+    if not quiet and len(found)>MAX_FILES: print('WARNING: %d discovered domains; only %d freshest logs scanned; use --domain for others'%(len(found),MAX_FILES))
     ordered=sorted(((mtime,d,p) for d,(_,mtime,p) in found.items()), reverse=True)
     # Different paths (e.g. panel aliases) can refer to the same log inode.
     unique=[]; seen=set()
@@ -2137,10 +2139,345 @@ def integration_hint():
     print('Apache mod_ratelimit controls bandwidth, not request frequency.')
     print('Cloudflare: rules use UA/PHP matching, not CF-Connecting-IP. No real_ip trust settings are modified.')
 
+# Doctor has its own parser and report schema. Never pass raw command output,
+# request strings or arbitrary process names into the shareable report.
+DOCTOR_SCHEMA='server-guard-doctor/1'
+DOCTOR_SERVICES=('nginx','php-fpm','mysql','apache')
+DOCTOR_TIMES=re.compile(r'^\s+rt=([0-9]{1,6}(?:\.[0-9]{1,6})?)(?:\s+urt=([0-9]{1,6}(?:\.[0-9]{1,6})?|-))?\s*$')
+DOCTOR_PROC_LIMIT=4096
+
+def doctor_service(comm):
+    if re.match(r'^php-fpm(?:-?[0-9.]+)?$',comm): return 'php-fpm'
+    if comm in ('mysqld','mariadbd','mysqld_safe'): return 'mysql'
+    if comm in ('httpd','apache2'): return 'apache'
+    if comm in ('nginx','php','python','python3','java','node','redis-server','postgres','docker','containerd','kworker','rsync','gzip','tar'): return comm
+    return 'other'
+
+def doctor_proc(line):
+    # comm can contain spaces and parentheses. Match pid AND starttime.
+    left=line.index('('); right=line.rindex(')')
+    fields=line[right+1:].split()
+    return ((int(line[:left]),int(fields[19])),doctor_service(line[left+1:right]),
+            int(fields[11])+int(fields[12]),max(0,int(fields[21])))
+
+def doctor_read(path):
+    with open(path,'rb') as f: return decode(f.read(65536))
+
+def doctor_snapshot():
+    snap={'time':monotonic_now(),'procs':{},'missed':0,'truncated':False}
+    try:
+        snap['cpu']=[int(x) for x in doctor_read('/proc/stat').splitlines()[0].split()[1:9]]
+    except (OSError,IOError,ValueError,IndexError): pass
+    for name in ('meminfo','vmstat'):
+        try:
+            for row in doctor_read('/proc/'+name).splitlines():
+                parts=row.split()
+                if len(parts)>=2 and parts[0].rstrip(':') in ('MemTotal','MemAvailable','SwapTotal','SwapFree','pgpgin','pgpgout','pswpin','pswpout'):
+                    snap[parts[0].rstrip(':')]=int(parts[1])
+        except (OSError,IOError,ValueError): pass
+    try: pids=sorted(int(p) for p in os.listdir('/proc') if p.isdigit())
+    except (IOError,OSError): snap['truncated']=True; return snap
+    snap['truncated']=len(pids)>DOCTOR_PROC_LIMIT
+    for pid in pids[:DOCTOR_PROC_LIMIT]:
+        if pid==os.getpid(): continue
+        try:
+            key,service,ticks,rss=doctor_proc(doctor_read('/proc/%d/stat'%pid))
+            snap['procs'][key]=(service,ticks,rss)
+        except (OSError,IOError,ValueError,IndexError): snap['missed']+=1
+    return snap
+
+def doctor_resources(a,b,local):
+    elapsed=max(.001,b['time']-a['time'])
+    metrics={'sample_s':round(elapsed,3),'cpu_capacity':available_cpus()}
+    try:
+        for period,value in zip((1,5,15),os.getloadavg()):
+            metrics['load_%dm'%period]=round(value,2)
+        if metrics['cpu_capacity']:
+            metrics['load_per_cpu']=round(metrics['load_1m']/metrics['cpu_capacity'],2)
+    except (AttributeError,OSError): pass
+    delta=[max(0,y-x) for x,y in zip(a.get('cpu',[]),b.get('cpu',[]))]
+    if len(delta)==8 and sum(delta):
+        for label,idx in [('cpu_busy_pct',(0,1,2,5,6)),('iowait_pct',(4,)),('steal_pct',(7,))]:
+            metrics[label]=round(100.*sum(delta[i] for i in idx)/sum(delta),2)
+    for name,key in [('MemTotal','ram_total_mib'),('MemAvailable','ram_available_mib'),('SwapTotal','swap_total_mib')]:
+        if name in b: metrics[key]=round(b[name]/1024.,1)
+    if 'SwapTotal' in b and 'SwapFree' in b:
+        metrics['swap_used_mib']=round((b['SwapTotal']-b['SwapFree'])/1024.,1)
+    for name,key in [('pgpgin','read_kib_s'),('pgpgout','write_kib_s'),('pswpin','swap_in_pages_s'),('pswpout','swap_out_pages_s')]:
+        if name in a and name in b and b[name]>=a[name]:
+            metrics[key]=round((b[name]-a[name])/elapsed,1)
+    ticks_s=os.sysconf('SC_CLK_TCK')*elapsed
+    page_mib=os.sysconf('SC_PAGE_SIZE')/1048576.
+    services={name:dict(count=0,cpu_pct=0.,rss_mib=0.) for name in DOCTOR_SERVICES}
+    top=[]; unmatched=0
+    for key,(service,ticks,pages) in b['procs'].items():
+        old=a['procs'].get(key)
+        cpu_pct=None
+        if old is not None and old[0]==service and ticks>=old[1]:
+            cpu_pct=100.*(ticks-old[1])/ticks_s
+        else: unmatched+=1
+        if service in services:
+            s=services[service]; s['count']+=1
+            s['rss_mib']+=pages*page_mib
+            if cpu_pct is not None: s['cpu_pct']+=cpu_pct
+        if cpu_pct is not None:
+            row=dict(pid=key[0],service=service,cpu_pct=round(cpu_pct,1),rss_mib=round(pages*page_mib,1))
+            if local:
+                try:
+                    row['comm']=re.sub('[^A-Za-z0-9_.+-]','_',doctor_read('/proc/%d/comm'%key[0]).strip()[:32])
+                except (OSError,IOError): pass
+            top.append(row)
+    for s in services.values():
+        for k in ('cpu_pct','rss_mib'): s[k]=round(s[k],1)
+    top.sort(key=lambda r:(-r['cpu_pct'],-r['rss_mib'],r['pid']))
+    return dict(metrics=metrics,services=services,top=top[:8],processes_seen=len(b['procs']),
+                processes_truncated=a['truncated'] or b['truncated'],
+                process_reads_missed=a['missed']+b['missed'],processes_unmatched=unmatched)
+
+def doctor_check(args):
+    try: return command(args,2)
+    except GuardError: return -1,'',''
+
+def doctor_platform():
+    checks={'root':os.geteuid()==0,'python':'%d.%d.%d'%sys.version_info[:3],
+            'systemd':os.path.isdir('/run/systemd/system')}
+    for name in ('curl','timeout','nginx','httpd','apache2','systemctl'):
+        checks[name]=any(os.access(os.path.join(p,name),os.X_OK) for p in os.environ['PATH'].split(':'))
+    if checks['systemd'] and checks['systemctl'] and checks['timeout']:
+        for unit in ('nginx','server-guard-expire.timer'):
+            rc,out,_=doctor_check(['systemctl','is-active',unit])
+            checks[unit+'_state']=out.strip() if out.strip() in ('active','inactive','failed','activating') else 'unknown'
+    if checks['nginx']:
+        rc,out,err=doctor_check(['nginx','-v'])
+        v=re.search(r'nginx/([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})',out+err)
+        if v and not rc:
+            checks['nginx_version']=v.group(1)
+            checks['observe_version_ok']=tuple(map(int,v.group(1).split('.')))>=(1,17,1)
+    # nginx -T can open/create logs. Only inspect bounded standard config files.
+    found=0; conflicts=False; proxy=False
+    paths=['/etc/nginx/nginx.conf']+sorted(glob.glob('/etc/nginx/conf.d/*.conf'))[:63]
+    for path in paths:
+        try: body=decode(read_bytes(path,256*1024))
+        except (OSError,IOError,GuardError): continue
+        found+=1
+        if RATE_DIRECTIVE.search(body): conflicts=True
+        if re.search(r'(?m)^\s*(?:real_ip_header|set_real_ip_from|real_ip_recursive)\s',body): proxy=True
+    checks.update(config_files_sampled=found,limit_req_seen=conflicts,real_ip_seen=proxy)
+    return checks
+
+def doctor_id(value):
+    return digest(value.encode('utf-8'))[:16]
+
+def doctor_stats():
+    return dict(requests=0,http_429=0,http_5xx=0,http_499=0,rt=[],urt=[])
+
+def doctor_finish(stats):
+    for key in ('rt','urt'):
+        samples=sorted(stats.pop(key))
+        stats[key+'_samples']=len(samples)
+        if samples:
+            stats[key+'_p95_ms']=round(samples[(95*len(samples)-1)//100]*1000,2)
+            stats[key+'_sum_s']=round(sum(samples),3)
+    return stats
+
+def doctor_http(lines,now,deadline,local,depth):
+    totals=doctor_stats(); paths={}; cache={}; first=None; last=None
+    bad=0; parsed=0; overflow=False
+    for i,line in enumerate(lines):
+        if i%256==0: check_budget(deadline)
+        m=LOG.match(line)
+        if not m or len(m.group(2))>64 or not ip_bytes(m.group(1)):
+            bad+=1; continue
+        stamp=m.group(2)
+        if stamp not in cache:
+            if len(cache)>=2048: cache.clear()
+            cache[stamp]=timestamp(stamp)
+        ts=cache[stamp]
+        if ts is None or ts>now+5: bad+=1; continue
+        parsed+=1
+        if ts>=now: continue
+        first=ts if first is None else min(first,ts)
+        depth["first"]=first
+        last=ts if last is None else max(last,ts)
+        if ts<now-60: continue
+        path=m.group(4).split('?',1)[0]
+        if len(path)>200: path='[long]'
+        if path not in paths:
+            if len(paths)>=4096: overflow=True; path='[other]'
+            if path not in paths: paths[path]=doctor_stats()
+        code=m.group(5)
+        times=DOCTOR_TIMES.match(line[m.end():])
+        for record in (totals,paths[path]):
+            record['requests']+=1
+            record['http_429']+=int(code=='429')
+            record['http_499']+=int(code=='499')
+            record['http_5xx']+=int(code.startswith('5'))
+            if times:
+                record['rt'].append(float(times.group(1)))
+                if times.group(2) not in (None,'-'): record['urt'].append(float(times.group(2)))
+    routes=[]
+    for path,stats in paths.items():
+        stats['id']=doctor_id(path)
+        if local and re.match(r'^/[a-zA-Z0-9_./-]{0,199}\Z',path): stats['path']=path
+        routes.append(doctor_finish(stats))
+    routes.sort(key=lambda x:(-x.get('rt_sum_s',0),-x['requests'],x['id']))
+    full=first is not None and first<=now-60 and last>=now-5
+    totals.update(parsed=parsed,unparsed=bad,paths_grouped=overflow,boundaries=full,
+                  last_age_s=now-last if last is not None else None,top_paths=routes[:5])
+    return doctor_finish(totals)
+
+def doctor_sites(domain,now,seconds,local):
+    sites=[]; partial=False
+    deadline=monotonic_now()+seconds
+    try: logs=discover_logs(domain,now,quiet=True)
+    except (OSError,IOError,GuardError): return [],True
+    if not domain and not logs:
+        # A standard shared log cannot safely be attributed to one vhost.
+        for path in ('/var/log/nginx/access.log','/var/log/apache2/access.log','/var/log/httpd/access_log'):
+            try: st=os.stat(path)
+            except (OSError,IOError): continue
+            if stat.S_ISREG(st.st_mode) and st.st_mtime>=now-WINDOW:
+                logs.append((st.st_mtime,None,path))
+    for _,name,path in logs:
+        item={'id':doctor_id(name or path),'shared_log':name is None}
+        if local:
+            if name: item['domain']=name
+            else: item['log']=path
+        try:
+            with regular_open(path) as f:
+                depth={}
+                stream=tail_records(f,now,deadline,[],depth,now-60,(120000,24*1024*1024))
+                item.update(doctor_http(stream,now,deadline,local,depth))
+                item['tail_limited']=depth['limited']
+                if not item['parsed']: item['error']='unrecognized_or_empty'
+        except ScanDeadline:
+            partial=True; break
+        except (GuardError,OSError,IOError): item['error']='unreadable'
+        sites.append(item)
+    sites.sort(key=lambda x:(-x.get('rt_sum_s',0),-x.get('requests',0),x['id']))
+    return sites,partial
+
+def doctor_baseline(path):
+    try:
+        data=json.loads(decode(read_bytes(path,1024*1024)))
+        if (isinstance(data,dict) and data.get('schema')==DOCTOR_SCHEMA and
+                isinstance(data.get('metrics'),dict) and isinstance(data.get('sites'),list)):
+            return data
+    except (OSError,IOError,ValueError,RuntimeError,GuardError): pass
+    fail('Invalid doctor baseline. Use a regular --doctor --json file up to 1 MiB.')
+
+def doctor_diff(report,old):
+    # Compare only named numeric fields. Never echo strings from a supplied file.
+    def changes(current,prior,keys):
+        result={}
+        for key in keys:
+            x=current.get(key); y=prior.get(key)
+            if (type(x) in (float,int) and type(y) in (float,int)
+                    and abs(x)<1e16 and abs(y)<1e16):
+                result[key]=round(x-y,3)
+        return result
+    if not report.get('boot_id') or report['boot_id']!=old.get('boot_id'):
+        fail('Cannot compare different or unidentified system boots.')
+    if old.get('schema')!=DOCTOR_SCHEMA or type(old.get('epoch'))!=int or old['epoch']>=report['epoch']:
+        fail('Expected an earlier doctor snapshot.')
+    elapsed=report['epoch']-old['epoch']
+    diff={'elapsed_s':elapsed,'system':changes(report['metrics'],old['metrics'],
+          ('cpu_busy_pct','iowait_pct','steal_pct','load_1m','ram_available_mib','swap_used_mib','read_kib_s','write_kib_s')),'sites':{}}
+    def usable(site):
+        return site.get('boundaries') and not site.get('unparsed') and not site.get('error')
+    diff['services']={}
+    previous=old.get('services')
+    if isinstance(previous,dict):
+        for name,service in report['services'].items():
+            if isinstance(previous.get(name),dict):
+                diff['services'][name]=changes(service,previous[name],('cpu_pct','rss_mib','count'))
+    prior={s['id']:s for s in old['sites'] if isinstance(s,dict) and isinstance(s.get('id'),type(u'')) and usable(s)}
+    for site in report['sites']:
+        before=prior.get(site['id'])
+        if elapsed<60 or not before or not usable(site): continue
+        diff['sites'][site['id']]=changes(site,before,('requests','http_429','http_499','http_5xx','rt_p95_ms','urt_p95_ms'))
+    return diff
+
+def doctor_text(report):
+    def fields(data):
+        return ' '.join('%s=%s'%(k,data[k]) for k in sorted(data) if k!='top_paths')
+    print('SERVER GUARD',VERSION,'DOCTOR UTC',report['utc'],'LOCAL' if report['local'] else 'SHARE')
+    print('Только диагностика. Конфигурация и службы не изменены.')
+    print('SYSTEM',fields(report['metrics']))
+    print('CPU процессов в % одного ядра, RSS суммирует общие страницы. Системные счётчики могут относиться ко всему хосту.')
+    print('PROCESSES seen=%d missed=%d unmatched=%d truncated=%s'%(report['processes_seen'],
+          report['process_reads_missed'],report['processes_unmatched'],report['processes_truncated']))
+    for name in DOCTOR_SERVICES: print('SERVICE',name,fields(report['services'][name]))
+    for proc in report['top']: print('TOP',fields(proc))
+    print('CHECK',fields(report['checks']))
+    print('Предварительная проверка стандартных файлов. Для проверки конкретного плана используйте --dry-run.')
+    print('HTTP 60s sites=%d partial=%s'%(len(report['sites']),report['partial']))
+    for site in report['sites']:
+        print('SITE',fields(site))
+        for route in site.get('top_paths',[]): print('  PATH',fields(route))
+    if report.get('diff'):
+        diff=report['diff']
+        print('Изменения относительно исходного замера через %d с'%diff['elapsed_s'])
+        print('DELTA',fields(diff['system']))
+        for key,value in sorted(diff['services'].items()): print('DELTA SERVICE',key,fields(value))
+        for key,value in sorted(diff['sites'].items()): print('DELTA SITE',key,fields(value))
+        if not diff['sites']: print('Нет сопоставимых непересекающихся окон HTTP за 60 с.')
+    for msg in report['notes']: print('INFO',msg)
+    if not report['local']: print('Для расшифровки имён на сервере используйте --doctor --local. Этот локальный вывод не публикуйте.')
+
+def doctor_main(argv):
+    global EXTRA_LOG,QUICK
+    parser=argparse.ArgumentParser(prog='server_guard.sh --doctor',description='Read-only resource and HTTP report')
+    parser.add_argument('--domain',help='Only inspect the named virtual host')
+    parser.add_argument('--log',help='Absolute combined log for --domain')
+    parser.add_argument('--scan-seconds',type=int,default=10,help='HTTP scan budget, 5..120')
+    parser.add_argument('--local',action='store_true',help='Private report with domains, paths and executable names')
+    parser.add_argument('--json',action='store_true',help='Emit a single JSON snapshot to stdout')
+    parser.add_argument('--compare',help='Earlier --doctor --json snapshot from this boot')
+    args=parser.parse_args(argv)
+    domain=(args.domain or '').lower()
+    if args.domain is not None and not valid_domain(domain): parser.error('Invalid domain')
+    if args.log is not None and (not domain or not os.path.isabs(args.log)): parser.error('Use --log with --domain and an absolute path')
+    if not 5<=args.scan_seconds<=120: parser.error('Invalid scan budget')
+    EXTRA_LOG=args.log; QUICK=True
+    old=doctor_baseline(args.compare) if args.compare is not None else None
+    a=doctor_snapshot(); time.sleep(1); b=doctor_snapshot()
+    report=doctor_resources(a,b,args.local)
+    now=int(time.time())
+    try: boot=doctor_id(doctor_read('/proc/sys/kernel/random/boot_id').strip())
+    except (OSError,IOError): boot=None
+    sites,partial=doctor_sites(domain,now,args.scan_seconds,args.local)
+    checks=doctor_platform()
+    notes=[]
+    if any(s.get('shared_log') for s in sites): notes.append('Общий журнал может содержать несколько сайтов. Связь с конкретным доменом не установлена.')
+    if len(sites)==MAX_FILES: notes.append('Показаны только самые свежие журналы. Уточните --domain.')
+    if report['processes_truncated']: notes.append('Превышен лимит процессов. Статистика служб неполная.')
+    if not sites: notes.append('Свежие доменные журналы не найдены. Проверьте права или укажите --domain и --log одного сайта.')
+    if partial: notes.append('Анализ HTTP неполный. Проверьте файл или укажите один домен и настройте --scan-seconds.')
+    if any(s.get('error') or s.get('unparsed') for s in sites): notes.append('Проверьте права и формат журнала. Ожидается combined.')
+    if any(not s.get('boundaries') for s in sites): notes.append('Нет данных на границах минуты. Число запросов может быть занижено.')
+    if sites and not any(s.get('rt_samples') for s in sites): notes.append('Нет замеров задержки. Ожидается combined с полем rt=$request_time и необязательным urt=$upstream_response_time.')
+    if not checks['systemd']: notes.append('Не обнаружен systemd. Проверьте управление службами до применения.')
+    if not checks['nginx'] or not checks.get('observe_version_ok'): notes.append('Проверьте версию Nginx и поддержку limit_req_dry_run перед наблюдением.')
+    if checks['limit_req_seen']: notes.append('Обнаружены директивы limit_req. Проверьте наследование.')
+    if checks['real_ip_seen']: notes.append('Проверьте доверенные прокси и соответствие адресов перед ограничением по IP.')
+    if report['metrics'].get('load_per_cpu',0)>=1: notes.append('Высокая нагрузка. Проверьте процессы и ожидание ввода-вывода.')
+    report.update(schema=DOCTOR_SCHEMA,version=VERSION,epoch=now,boot_id=boot,local=args.local,
+                  utc=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime(now)),sites=sites,
+                  partial=partial,checks=checks,notes=notes)
+    if old is not None: report['diff']=doctor_diff(report,old)
+    if args.json: print(json.dumps(report,sort_keys=True,allow_nan=False))
+    else: doctor_text(report)
+    return 4 if partial else 0
+
 def main():
     global BACKEND,POLICY,RATE,ALLOW,TTL,EXTRA_INCLUDE,EXTRA_LOG,VERIFY_DNS,CF_CHECK,EXTERNAL_EXPIRY,WORDPRESS,OBSERVE,HISTORY,AUTO_SCAN,VERBOSE,FINAL_REPORT,RUN_RESULT,PROXY_IP,QUICK,SCAN_SECONDS,SCAN_PARTIAL
     FINAL_REPORT=False; RUN_RESULT='Изменения не внесены.'
-    parser=argparse.ArgumentParser(description='Server Guard '+VERSION+' — bounded local HTTP flood mitigation')
+    if '--doctor' in sys.argv[1:]:
+        argv=sys.argv[1:]
+        argv.remove('--doctor')
+        return doctor_main(argv)
+    parser=argparse.ArgumentParser(epilog='Use --doctor --help for read-only diagnostics and before/after comparison.',description='Server Guard '+VERSION+' — bounded local HTTP flood mitigation')
     parser.add_argument('--version',action='version',version=VERSION)
     parser.add_argument('--domain',help='Limit inspection to one exact vhost')
     parser.add_argument('--route',help='Select one exact PHP path among current behavioral candidates for --domain')

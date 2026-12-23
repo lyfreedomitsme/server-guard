@@ -1,36 +1,37 @@
-# Первый запуск Server Guard 0.18.0 на Linux с Nginx
+# Первый запуск Server Guard 0.19.0 на Linux с Nginx
 
-Для первого знакомства достаточно **проверить файл и запустить `--dry-run`**. Этот режим не меняет конфигурацию. Обычный запуск открывает меню. Отдельная служба для разового анализа не нужна.
+Для диагностики без установки используйте [одну команду с --doctor](README.md#диагностика-одной-командой). Для проверки конкретного правила достаточно **проверить файл и запустить `--dry-run`**. Этот режим не меняет конфигурацию. Обычный запуск открывает меню. Отдельная служба для разового анализа не нужна.
 
 Команды ниже рассчитаны на Bash в SSH-сессии администратора с правами root. Для первой установки правил используйте тестовую копию сайта. Нужны Bash 4.2+, Python 3 (есть совместимость с 2.7), GNU timeout, curl и sha256sum. Применение рассчитано на Nginx с `-T`, службой `nginx` под управлением systemd и поддерживаемой схемой подключения конфигурации. Для наблюдения нужна директива `limit_req_dry_run` (Nginx 1.17.1+). Эти примеры относятся к Nginx.
 
 ## 1. Получить проверенную версию
 
-Ниже закреплён [коммит 52e7878](https://github.com/lyfreedomitsme/server-guard/commit/52e7878bf0939b0899fa2c5f2345706a58692362) из [PR №7](https://github.com/lyfreedomitsme/server-guard/pull/7). Сверьте хеш по доверенному каналу и [просмотрите скрипт](https://github.com/lyfreedomitsme/server-guard/blob/52e7878bf0939b0899fa2c5f2345706a58692362/server_guard.sh) перед исполнением. Хеш из того же источника проверяет целостность, но не подтверждает авторство. См. [SECURITY.md](SECURITY.md).
+Ниже закреплён [коммит 57407e7](https://github.com/lyfreedomitsme/server-guard/commit/57407e7759dfb8842705d65ca551e81d9e9d4605). Сверьте хеш по доверенному каналу и [просмотрите скрипт](https://github.com/lyfreedomitsme/server-guard/blob/57407e7759dfb8842705d65ca551e81d9e9d4605/server_guard.sh) перед исполнением. Хеш из того же источника проверяет целостность, но не подтверждает авторство. См. [SECURITY.md](SECURITY.md).
 
 Выполните один раз. Если уже существует каталог с этим именем, команда остановится. Сохраните локальную копию для отката.
 
 ```bash
-mkdir -m 700 /root/server-guard-0.18.0 &&
-cd /root/server-guard-0.18.0 &&
+mkdir -m 700 /root/server-guard-0.19.0 &&
+cd /root/server-guard-0.19.0 &&
 curl -q -fsSL --proto '=https' --max-time 60 \
-  https://raw.githubusercontent.com/lyfreedomitsme/server-guard/52e7878bf0939b0899fa2c5f2345706a58692362/server_guard.sh \
+  https://raw.githubusercontent.com/lyfreedomitsme/server-guard/57407e7759dfb8842705d65ca551e81d9e9d4605/server_guard.sh \
   -o server_guard.sh.part &&
-echo '8506b458d35c0417f9b9b894fc6a7ea6a930edea00cae6c7858f527067debda2  server_guard.sh.part' | sha256sum -c - &&
+echo '6ff5f21019105bfa29a19dc91a9d67d04e9ec8e554fab02098358c721d21fbd7  server_guard.sh.part' | sha256sum -c - &&
 bash -n server_guard.sh.part &&
 mv server_guard.sh.part server_guard.sh &&
 bash server_guard.sh --version
 ```
 
-Ожидайте успешную проверку хеша и версию `0.18.0`. При ошибке загрузки или проверки остановитесь. Не запускайте файл `.part`.
+Ожидайте успешную проверку хеша и версию `0.19.0`. При ошибке загрузки или проверки остановитесь. Не запускайте файл `.part`.
 
 ## 2. Проверить один сайт без изменений
 
 Замените `example.com` на точное имя сайта без схемы и пути. В новой SSH-сессии снова задайте обе переменные.
 
 ```bash
-SG=/root/server-guard-0.18.0/server_guard.sh
+SG=/root/server-guard-0.19.0/server_guard.sh
 DOMAIN=example.com
+bash "$SG" --doctor --domain "$DOMAIN"
 bash "$SG" --list --domain "$DOMAIN"
 bash "$SG" --dry-run --backend nginx --quick --domain "$DOMAIN"
 ```
@@ -101,9 +102,9 @@ bash "$SG" --apply --shared-sources "${PLAN[@]}"
 Работает и в новой SSH-сессии. Укажите свой домен. Команда `--rollback` снимает управляемый профиль **без дополнительного вопроса**.
 
 ```bash
-bash /root/server-guard-0.18.0/server_guard.sh --rollback example.com
+bash /root/server-guard-0.19.0/server_guard.sh --rollback example.com
 nginx -t
-bash /root/server-guard-0.18.0/server_guard.sh --list --domain example.com
+bash /root/server-guard-0.19.0/server_guard.sh --list --domain example.com
 ```
 
 Убедитесь, что получено `ROLLED BACK`, проверьте ответ сайта. Если reload не подтвердился, проверьте `systemctl status nginx` и `journalctl -u nginx -n 50`. Сохраните журнал транзакции в `/var/lib/server-guard/`. После устранения причины повторите откат той же версией. Если скрипт сообщает об изменённом файле, сначала сравните изменения с конфигурацией панели.
