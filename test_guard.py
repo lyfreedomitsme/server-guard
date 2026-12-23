@@ -13,6 +13,111 @@ def line(ip, ua=UA,path='/viewforum.php?token=hidden',status='200',stamp=STAMP):
 class Tests(unittest.TestCase):
     def setUp(self):
         scope.update(BACKEND='nginx',POLICY='block',RATE=5,ALLOW=[],TTL=0,EXTRA_INCLUDE=None,EXTRA_LOG=None,VERIFY_DNS=False,CF_CHECK=False,EXTERNAL_EXPIRY=False,WORDPRESS=False,OBSERVE=False,HISTORY=None,AUTO_SCAN=False,VERBOSE=True,PROXY_IP=None,QUICK=False,SCAN_SECONDS=20,SCAN_PARTIAL=False,MENU_HINTS=[])
+    def test_doctor_proc_stats_and_pid_reuse(self):
+        raw='41 (php-fpm8.4) '+' '.join(['S']+['0']*10+['50','25']+['0']*6+['999','0','256'])
+        self.assertEqual(scope['doctor_proc'](raw),((41,999),'php-fpm',75,256))
+        self.assertEqual(scope['doctor_proc'](raw.replace('php-fpm8.4','strange ) comm'))[1],'other')
+        a=dict(time=1,procs={(41,999):('php-fpm',75,256),(2,5):('mysql',1,20)},
+               truncated=False,missed=0,cpu=[0]*8,pgpgin=500)
+        b=dict(a,time=2,procs={(41,999):('php-fpm',175,256),(2,6):('mysql',500,20)},
+               cpu=[20,0,10,60,5,0,0,5],pgpgin=600,SwapTotal=2048,SwapFree=1024)
+        with patch.object(os,'sysconf',side_effect=lambda key:100 if key=='SC_CLK_TCK' else 4096),patch.dict(scope,{'available_cpus':lambda:2}):
+            r=scope['doctor_resources'](a,b,False)
+        self.assertEqual(r['processes_unmatched'],1)
+        self.assertEqual(r['services']['php-fpm']['cpu_pct'],100.)
+        self.assertEqual(r['services']['mysql']['cpu_pct'],0.)
+        self.assertEqual(r['metrics']['cpu_busy_pct'],30.)
+        self.assertEqual(r['metrics']['iowait_pct'],5.)
+        self.assertEqual(r['metrics']['swap_used_mib'],1.)
+        self.assertEqual(r['metrics']['read_kib_s'],100.)
+        self.assertNotIn('comm',r['top'][0])
+    def test_doctor_http_timing_and_privacy(self):
+        def row(sec,path='/secret.php?access_token=SENSITIVE',status='200'):
+            stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime(NOW+sec))
+            return line('192.0.2.17','PRIVATEUA',path,status,stamp)
+        lines=[row(-60,status='503')+' rt=2.500 urt=2.000',row(-2,status='429')+' rt=0.005 urt=-',
+               row(-1,'/fast.php')+' rt=0.002 urt=0.001',row(-3,'/fast.php'),row(-61),row(0),'garbage']
+        for local in (True,False):
+            r=scope['doctor_http'](lines,NOW,None,local,{})
+            self.assertTrue(r['boundaries'])
+            self.assertEqual((r['requests'],r['http_429'],r['http_5xx'],r['unparsed']),(4,1,1,1))
+            self.assertEqual((r['rt_samples'],r['urt_samples'],r['rt_p95_ms']),(3,2,2500))
+            self.assertEqual(r['top_paths'][0].get('path'),'/secret.php' if local else None)
+            for value in ('SENSITIVE','PRIVATEUA','192.0.2.17'): self.assertNotIn(value,str(r))
+            if not local: self.assertNotIn('secret.php',str(r))
+    def test_doctor_plain_combined_no_fake_latency(self):
+        stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime(NOW-1))
+        row=line('192.0.2.10',stamp=stamp)
+        r=scope['doctor_http']([row,row+' rt=NaN',row+' rt=0.1 urt=0.2, 0.3'],NOW,None,False,{})
+        self.assertEqual(r['rt_samples'],0)
+        self.assertNotIn('rt_p95_ms',r)
+        self.assertFalse(r['boundaries'])
+    def test_doctor_shared_log_is_not_a_domain(self):
+        stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime(NOW-1))
+        with tempfile.NamedTemporaryFile() as f:
+            f.write((line('192.0.2.1',stamp=stamp)+'\n').encode())
+            f.flush()
+            original=scope['regular_open']
+            st=os.stat(f.name)
+            with patch.dict(scope,{'discover_logs':lambda *a,**kw:[], 'regular_open':lambda path:original(f.name)}),patch.object(os,'stat',return_value=st):
+                sites,partial=scope['doctor_sites']('',int(st.st_mtime),10,True)
+                self.assertTrue(sites and all(s['shared_log'] and 'domain' not in s for s in sites))
+                self.assertFalse(scope['doctor_sites']('unrelated.test',NOW,10,True)[0])
+    def test_doctor_busy_log(self):
+        with tempfile.TemporaryDirectory() as td:
+            p=pathlib.Path(td)/'private.log'
+            with p.open('w') as f:
+                for sec in range(-60,0):
+                    stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime(NOW+sec))
+                    f.write((line('192.0.2.15',stamp=stamp)+' rt=0.003 urt=0.001\n')*1700)
+            with patch.dict(scope,{'EXTRA_LOG':str(p)}):
+                sites,partial=scope['doctor_sites']('private.test',NOW,20,False)
+            self.assertFalse(partial)
+            self.assertEqual(sites[0]['requests'],102000)
+            self.assertTrue(sites[0]['boundaries'])
+            self.assertEqual(sites[0]['urt_p95_ms'],1.)
+            self.assertNotIn('private',str(sites))
+    def test_doctor_compare_limits(self):
+        old={'schema':scope['DOCTOR_SCHEMA'],'epoch':NOW-60,'metrics':{'load_1m':9,'cpu_busy_pct':'secret'},
+             'sites':[{'id':'site','boundaries':True,'requests':10}],'boot_id':'boot'}
+        now=dict(old,metrics={'load_1m':4,'cpu_busy_pct':50},services={},epoch=NOW,
+                 sites=[{'id':'site','boundaries':True,'requests':7}])
+        diff=scope['doctor_diff'](now,old)
+        self.assertEqual(diff['system'],{'load_1m':-5})
+        self.assertEqual(diff['sites']['site']['requests'],-3)
+        for override in ({'epoch':NOW-10},{'sites':[dict(old['sites'][0],unparsed=1)]}):
+            self.assertFalse(scope['doctor_diff'](now,dict(old,**override))['sites'])
+        with self.assertRaises(scope['GuardError']): scope['doctor_diff'](now,dict(old,boot_id='other'))
+    def test_doctor_cli_json_no_mutations(self):
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            path=pathlib.Path(td)/'private.log'
+            path.write_text('broken secret\n')
+            argv=['guard','--doctor','--json','--domain','private.test','--log',str(path)]
+            def forbidden(*args): self.fail('unexpected action')
+            with patch.object(scope['sys'],'argv',argv),patch.dict(scope,{'apply':forbidden,'state_setup':forbidden,
+                    'rollback':forbidden,'print_platform':forbidden,'doctor_platform':lambda:dict(systemd=True,nginx=False,real_ip_seen=False,limit_req_seen=False)}),patch.object(time,'sleep'),patch('sys.stdout',new_callable=io.StringIO) as out:
+                self.assertEqual(scope['main'](),0)
+                data=json.loads(out.getvalue())
+                self.assertEqual(data['sites'][0]['error'],'unrecognized_or_empty')
+                self.assertNotIn('private.test',out.getvalue())
+                self.assertEqual(len(list(path.parent.iterdir())),1)
+            with self.assertRaises(scope['GuardError']): scope['doctor_baseline'](str(path))
+    def test_doctor_rejects_other_modes(self):
+        for extra in (['--apply'],['--rollback','example.test'],['--yes'],['--log','/tmp/log'],['--expire-only'],['--cloudflare-check']):
+            with patch.object(scope['sys'],'argv',['guard','--doctor']+extra),self.assertRaises(SystemExit) as exc:
+                scope['main']()
+            self.assertEqual(exc.exception.code,2)
+    def test_doctor_platform_read_only(self):
+        calls=[]
+        def cmd(argv,seconds):
+            calls.append(argv)
+            if argv==['nginx','-v']: return 0,'','nginx version: nginx/1.26.3'
+            return 0,'active',''
+        with patch.dict(scope,{'command':cmd,'read_bytes':lambda *a:b'limit_req zone=old;\nreal_ip_header X-Test;'}),patch.object(os,'access',return_value=True),patch.object(os.path,'isdir',return_value=True):
+            r=scope['doctor_platform']()
+        self.assertTrue(r['limit_req_seen'] and r['real_ip_seen'] and r['observe_version_ok'])
+        self.assertTrue(all(c[:2]==['systemctl','is-active'] or c==['nginx','-v'] for c in calls))
     def test_deferred_signal_enters_rollback(self):
         import signal
         previous=signal.getsignal(signal.SIGTERM)
