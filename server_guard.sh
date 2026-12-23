@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Server Guard 0.19.1 — Linux / Bash 4.2+ / Python 2.7 or 3
+# Server Guard 0.20.0 — Linux / Bash 4.2+ / Python 2.7 or 3
 set -o pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C PYTHONIOENCODING=utf-8
 cd / || exit 1
@@ -13,7 +13,7 @@ exec /usr/bin/env -i PATH="$PATH" LC_ALL=C PYTHONIOENCODING=utf-8 "$PY" -s -B - 
 from __future__ import print_function
 import argparse, calendar, collections, datetime, errno, fcntl, glob, hashlib
 import json, os, re, stat, subprocess, sys, tempfile, time, socket, fnmatch, signal, contextlib, select
-VERSION = '0.19.1'
+VERSION = '0.20.0'
 BACKEND = 'nginx'
 POLICY = 'block'
 RATE = 5
@@ -1702,6 +1702,52 @@ def measurement_report(domain=''):
     print('No automatic threshold changes; current CPU snapshot:')
     cpu()
 
+def guide_select(report):
+    print('\n=== ДИАГНОСТИКА | ЛОКАЛЬНЫЕ ДАННЫЕ, НЕ ПУБЛИКУЙТЕ ===')
+    m=report['metrics']
+    print('CPU %s%% | ядро %s%% | LA1 %s | создано процессов и потоков/с %s'%
+          tuple(m.get(k,'?') for k in ('cpu_busy_pct','cpu_system_pct','load_1m','tasks_s')))
+    print('PHP new_seen=%s | Apache new_seen=%s | MariaDB/MySQL CPU=%s%% одного ядра'%(
+        report['services']['php']['new_seen'],report['services']['apache']['new_seen'],
+        report['services']['mysql']['cpu_pct']))
+    if m.get('cpu_busy_pct',0)>=85:
+        print('Высокая загрузка CPU. Сверьте обработчик PHP, фоновые задачи и SQL. По числу запросов причину установить нельзя.')
+    c=report['coverage']
+    print('Распознано %d из %d журналов. Пропущено сверх лимита %d.'%(c['recognized'],c['selected'],c['omitted']))
+    if report['partial']: print('Обзор неполный. Проверьте --doctor или повторите для одного --domain.')
+    sites=sorted((s for s in report['sites'] if s.get('requests') and valid_domain(s.get('domain',''))),
+                 key=lambda s:-s['requests'])
+    for i,s in enumerate(sites,1):
+        print('%d) %s | запросов %d | IP %s | 5xx %d | %s'%(i,s['domain'],s['requests'],
+              s['logged_ips'],s['http_5xx'],'границы минуты есть' if s['boundaries'] else 'неполная минута'))
+    if not sites:
+        print('Нет трафика с привязкой к сайту. Проверьте путь и формат frontend-журнала.')
+        return
+    idx=choose_number('Номер сайта для проверки (Enter = выход): ',len(sites))
+    if idx is None: return
+    s=sites[idx]
+    for p in s['top_paths']:
+        print('  %s | запросов %d | 5xx %d'%(p.get('path',p['id']),p['requests'],p['http_5xx']))
+    if s.get('error') or s.get('unparsed') or not s['boundaries'] or s['source']=='backend':
+        print('Недостаточно данных. Проверьте формат frontend-журнала и повторите на полной минуте.')
+        return
+    if s['logged_ips']==1 or (s.get('top_ip_requests') or 0)*10>=9*s['requests']:
+        print('Один адрес даёт не менее 90% запросов. Проверьте прокси и NAT. Сопоставьте логи на входе и на сервере. Мастер не ограничивает такой IP.')
+        return
+    if tty_choice('Подтверждаете, что в журнале и Nginx видны реальные IP клиентов? [y/N]: ') not in ('y','yes'):
+        print('Сначала проверьте передачу адресов и доверенные прокси.')
+        return
+    return s['domain']
+
+def guide_action(candidates):
+    if SCAN_PARTIAL or not candidates:
+        print('Нет полного анализа с подходящим профилем. Проверьте PHP, SQL и журнал обратного прокси. Правил не добавлено.')
+        return
+    print('Найден профиль. Сначала рекомендуем наблюдение. Оба режима меняют конфигурацию Nginx после подтверждения.')
+    choice=tty_choice('1) Наблюдение без отказов  2) Ограничение с 429  Enter) Выход: ')
+    return {'1':'3','2':'1'}.get(choice)
+
+
 def startup_menu(domain):
     print('\n========================================')
     print(' SERVER GUARD '+VERSION+' | HTTP Anti-Flood')
@@ -1709,8 +1755,10 @@ def startup_menu(domain):
     print('1) Анализ HTTP-флуда и установка защиты')
     print('2) Продвинутые настройки / диагностика')
     print('3) Очистить профиль / снять защиту')
+    print('4) Мастер Nginx — диагностика, выбор сайта и план защиты')
     print('0) Выход без изменений [по умолчанию]')
-    action=tty_choice('Выберите [0/1/2/3]: ')
+    action=tty_choice('Выберите [0/1/2/3/4]: ')
+    if action=='4': return 'guide'
     if action=='1': return '1'
     if action=='3':
         if os.geteuid()!=0: print('Снятие требует root.'); return None
@@ -2175,7 +2223,10 @@ def doctor_read(path):
 def doctor_snapshot():
     snap={'time':monotonic_now(),'procs':{},'missed':0,'truncated':False}
     try:
-        snap['cpu']=[int(x) for x in doctor_read('/proc/stat').splitlines()[0].split()[1:9]]
+        rows=doctor_read('/proc/stat').splitlines()
+        snap['cpu']=[int(x) for x in rows[0].split()[1:9]]
+        for row in rows:
+            if row.startswith('processes '): snap['tasks']=int(row.split()[1])
     except (OSError,IOError,ValueError,IndexError): pass
     for name in ('meminfo','vmstat'):
         try:
@@ -2300,13 +2351,13 @@ def doctor_resources(a,b,local):
     except (AttributeError,OSError): pass
     delta=[max(0,y-x) for x,y in zip(a.get('cpu',[]),b.get('cpu',[]))]
     if len(delta)==8 and sum(delta):
-        for label,idx in [('cpu_busy_pct',(0,1,2,5,6)),('iowait_pct',(4,)),('steal_pct',(7,))]:
+        for label,idx in [('cpu_busy_pct',(0,1,2,5,6)),('cpu_system_pct',(2,)),('iowait_pct',(4,)),('steal_pct',(7,))]:
             metrics[label]=round(100.*sum(delta[i] for i in idx)/sum(delta),2)
     for name,key in [('MemTotal','ram_total_mib'),('MemAvailable','ram_available_mib'),('SwapTotal','swap_total_mib')]:
         if name in b: metrics[key]=round(b[name]/1024.,1)
     if 'SwapTotal' in b and 'SwapFree' in b:
         metrics['swap_used_mib']=round((b['SwapTotal']-b['SwapFree'])/1024.,1)
-    for name,key in [('pgpgin','read_kib_s'),('pgpgout','write_kib_s'),('pswpin','swap_in_pages_s'),('pswpout','swap_out_pages_s')]:
+    for name,key in [('tasks','tasks_s'),('pgpgin','read_kib_s'),('pgpgout','write_kib_s'),('pswpin','swap_in_pages_s'),('pswpout','swap_out_pages_s')]:
         if name in a and name in b and b[name]>=a[name]:
             metrics[key]=round((b[name]-a[name])/elapsed,1)
     ticks_s=os.sysconf('SC_CLK_TCK')*elapsed
@@ -2568,7 +2619,7 @@ def doctor_text(report,brief=False):
     for msg in report['notes']: print('INFO',msg)
     if not report['local']: print('Для расшифровки имён на сервере используйте --doctor --local. Этот локальный вывод не публикуйте.')
 
-def doctor_main(argv):
+def doctor_main(argv,collect=False):
     global EXTRA_LOG,QUICK
     parser=argparse.ArgumentParser(prog='server_guard.sh --doctor',description='Read-only resource and HTTP report')
     parser.add_argument('--domain',help='Only inspect the named virtual host')
@@ -2633,6 +2684,7 @@ def doctor_main(argv):
     report.update(schema=DOCTOR_SCHEMA,version=VERSION,epoch=now,boot_id=boot,local=args.local,
                   utc=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime(now)),sites=sites,
                   partial=partial,checks=checks,notes=notes)
+    if collect: return report
     if old is not None: report['diff']=doctor_diff(report,old)
     if args.json: print(json.dumps(report,sort_keys=True,allow_nan=False))
     else: doctor_text(report,args.brief)
@@ -2767,6 +2819,15 @@ def main():
         menu_action=startup_menu(domain)
         if menu_action is None: return
         if menu_action=='deep': QUICK=False; VERBOSE=True; report_only=True
+    guided=menu_action=='guide'
+    if guided:
+        if BACKEND=='apache' or POLICY!='rate' or not AUTO_SCAN or EXTRA_LOG or EXTRA_INCLUDE or args.deep_scan:
+            fail('Запустите мастер без дополнительных настроек или только с --domain')
+        BACKEND='nginx'
+        opts=['--local','--scan-seconds',str(SCAN_SECONDS)]
+        report=doctor_main(opts+(['--domain',domain] if domain else []),collect=True)
+        domain=guide_select(report)
+        if not domain: return
     if BACKEND=='auto': BACKEND=detect_backend()
     if args.policy is None: POLICY='block' if BACKEND=='apache' else 'rate'
     if args.rate is not None and POLICY!='rate': parser.error('--rate is only supported by Nginx')
@@ -2774,6 +2835,9 @@ def main():
     print_platform()
     candidates=inspect(domain,group_sources=True) if args.shared_sources else inspect(domain)
     scan_completed=monotonic_now()
+    if guided and not report_only:
+        menu_action=guide_action(candidates)
+        if not menu_action: return
     if interactive and os.geteuid()==0 and not report_only:
         cpu()
         result=interactive_menu(domain,candidates,BACKEND=='nginx' and POLICY=='rate' and AUTO_SCAN and not ALLOW and not EXTRA_INCLUDE,action=menu_action)
@@ -2858,6 +2922,8 @@ def main():
     lock=state_setup()
     try: apply(result['domain'],result['selected'],crawlers,expected=plan,evidence=result)
     finally: os.close(lock)
+    if guided:
+        print('Снятие профиля через пункт 3 главного меню. Для точных маршрутов со снимком сравните HTTP через 7 минут в меню 2 → 7.')
 if __name__=='__main__':
     for sig in (signal.SIGHUP,signal.SIGTERM): signal.signal(sig,interrupted)
     try: sys.exit(main() or 0)
