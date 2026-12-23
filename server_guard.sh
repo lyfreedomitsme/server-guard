@@ -2359,7 +2359,7 @@ def doctor_resources(a,b,local):
         metrics['swap_used_mib']=round((b['SwapTotal']-b['SwapFree'])/1024.,1)
     for name,key in [('tasks','tasks_s'),('pgpgin','read_kib_s'),('pgpgout','write_kib_s'),('pswpin','swap_in_pages_s'),('pswpout','swap_out_pages_s')]:
         if name in a and name in b and b[name]>=a[name]:
-            metrics[key]=round((b[name]-a[name])/elapsed,1)
+            metrics[key]=round((b[name]-a[name])/elapsed,2 if name=='tasks' else 1)
     ticks_s=os.sysconf('SC_CLK_TCK')*elapsed
     page_mib=os.sysconf('SC_PAGE_SIZE')/1048576.
     services={name:dict(count=0,cpu_pct=0.,rss_mib=0.) for name in DOCTOR_SERVICES}
