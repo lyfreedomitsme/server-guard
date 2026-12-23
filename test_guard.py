@@ -13,6 +13,93 @@ def line(ip, ua=UA,path='/viewforum.php?token=hidden',status='200',stamp=STAMP):
 class Tests(unittest.TestCase):
     def setUp(self):
         scope.update(BACKEND='nginx',POLICY='block',RATE=5,ALLOW=[],TTL=0,EXTRA_INCLUDE=None,EXTRA_LOG=None,VERIFY_DNS=False,CF_CHECK=False,EXTERNAL_EXPIRY=False,WORDPRESS=False,OBSERVE=False,HISTORY=None,AUTO_SCAN=False,VERBOSE=True,PROXY_IP=None,QUICK=False,SCAN_SECONDS=20,SCAN_PARTIAL=False,MENU_HINTS=[])
+    def test_fastpanel_39_sites_37_aliases(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=pathlib.Path(td)
+            panel=root/'fastpanel2-sites'
+            links=root/'www'
+            panel.mkdir(); links.mkdir()
+            paths=[]
+            for i in range(39):
+                name='s%d.test-frontend.access.log'%i
+                target=panel/name
+                target.write_text('test')
+                paths.append(str(target))
+                if i<37:
+                    alias=links/name
+                    alias.symlink_to(target)
+                    paths.append(str(alias))
+            # Map paths to the panel layout for discovery, leaving stat
+            # and lstat semantics to the actual fixture filesystem.
+            real_stat=os.stat; real_lstat=os.lstat
+            mapped={('/var/log/fastpanel2-sites/user/' if pathlib.Path(p).parent==panel else '/var/www/user/data/logs/')+pathlib.Path(p).name:p for p in paths}
+            with patch.object(scope['glob'],'glob',side_effect=lambda pat:list(mapped) if 'fastpanel2-sites' in pat else []),patch.object(os,'stat',side_effect=lambda p:real_stat(mapped[p])),patch.object(os,'lstat',side_effect=lambda p:real_lstat(mapped[p])):
+                found=scope['discover_logs']('',int(time.time()))
+                self.assertEqual(len(found),39)
+                self.assertTrue(all(path.startswith('/var/log/fastpanel2-sites/') for _,_,path in found))
+    def test_doctor_refuses_log_symlink_and_missing(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=pathlib.Path(td)
+            target=root/'private'
+            target.write_text('private data')
+            alias=root/'access.log'; alias.symlink_to(target)
+            for path,reason in [(alias,'symlink_refused'),(root/'missing','missing_or_rotated')]:
+                with patch.dict(scope,{'EXTRA_LOG':str(path)}):
+                    sites,partial=scope['doctor_sites']('secret.test',NOW,10,False)
+                self.assertTrue(partial)
+                self.assertEqual(sites[0]['error'],reason)
+                self.assertNotIn('private',str(sites))
+                self.assertNotIn(td,str(sites))
+    def test_doctor_brief_all_logs_and_errors(self):
+        sites=[dict(id=str(n),requests=n,wp_like=2,proxy_hits=1) for n in range(1,13)]
+        sites.append({'error':'permission_denied'})
+        totals=scope['doctor_http_totals'](sites)
+        self.assertEqual(totals,{'requests':78,'wp_like':24,'proxy_hits':12})
+        with patch.dict(scope,{'doctor_sites':lambda *args:(sites,True),
+                'doctor_platform':lambda:dict(systemd=True,nginx=False,real_ip_seen=False,limit_req_seen=False)}),patch.object(time,'sleep'),patch('sys.stdout',new_callable=io.StringIO) as out:
+            self.assertEqual(scope['doctor_main'](['--brief','--sample-seconds','1']),4)
+            self.assertIn('LOG_ERRORS permission_denied=1',out.getvalue())
+            self.assertEqual(out.getvalue().count('\nSITE '),10)
+            self.assertIn('requests=78',out.getvalue())
+            self.assertNotIn('  PATH ',out.getvalue())
+    def test_doctor_coverage(self):
+        entries=[{'parsed':1,'boundaries':True},{'error':'permission_denied'},{'parsed':2,'unparsed':1}]
+        c=scope['doctor_coverage'](entries,{'selected':4,'omitted':9})
+        self.assertEqual((c['recognized_pct'],c['failed'],c['not_scanned'],c['omitted'],c['windows_with_edges']),(50.,1,1,9,1))
+    def test_doctor_proxy_volume_and_wp_status(self):
+        rows=[]
+        for code,path in [('403','/wp-example.php'),('444','/wp-login.php'),('200','/index.php'),('429','/hello.php')]:
+            rows.append(line('192.0.2.7',path=path,status=code,stamp=time.strftime('%d/%b/%Y:%H:%M:%S +0000',time.gmtime(NOW-1))))
+        got=scope['doctor_http'](rows,NOW,None,False,{},scope['ip_bytes']('192.0.2.7'))
+        self.assertEqual((got['logged_ips'],got['peak_rps'],got['proxy_hits'],got['top_ip_requests']),(1,4,4,4))
+        self.assertEqual((got['wp_like'],got['wp_denied'],got['http_4xx'],got['http_2xx']),(2,2,3,1))
+        self.assertNotIn('192.0.2.7',str(got))
+        self.assertNotIn('wp-login',str(got))
+    def test_doctor_php_churn(self):
+        a=dict(time=0,procs={},uptime_ticks=1000,missed=0,truncated=False)
+        b=dict(a,time=.25,procs={(7,1010):('php',5,0)})
+        c=dict(a,time=.5,procs={(7,1020):('php',10,0)})
+        d=dict(a,time=1)
+        with patch.object(os,'sysconf',return_value=100):
+            _,usage,_,_=scope['doctor_activity'](a,[b,c,d])
+        self.assertEqual(usage['php'],(15.,2))
+        self.assertEqual(scope['doctor_service']('php-cgi'),'php')
+        self.assertEqual(scope['doctor_service']('php-fpm8.4'),'php-fpm')
+    def test_doctor_raid_status(self):
+        with patch.dict(scope,{'doctor_read':lambda p:'md0 : active raid1 sda sdb\n [2/1] [U_]\n recovery = 7%'}):
+            self.assertEqual(scope['doctor_raid'](),{'arrays':1,'degraded':1,'activity':'recovery'})
+    def test_doctor_db_status_local_only(self):
+        def check(argv):
+            self.assertIn('--protocol=socket',argv)
+            self.assertIn('--no-defaults',argv)
+            self.assertTrue(argv[-1].startswith('SHOW GLOBAL STATUS'))
+            return 0,'Questions\t100\nUptime\t200\nSecret\tprivate',''
+        with patch.object(os,'access',return_value=True),patch.dict(scope,{'doctor_check':check}):
+            a=scope['doctor_db']()
+        self.assertNotIn('Secret',a)
+        b=dict(a,Questions=130,_time=a['_time']+3)
+        self.assertEqual(scope['doctor_db_rates'](a,b)['Questions_s'],10)
+        self.assertNotIn('Questions_s',scope['doctor_db_rates'](a,dict(b,Uptime=1)))
     def test_doctor_proc_stats_and_pid_reuse(self):
         raw='41 (php-fpm8.4) '+' '.join(['S']+['0']*10+['50','25']+['0']*6+['999','0','256'])
         self.assertEqual(scope['doctor_proc'](raw),((41,999),'php-fpm',75,256))
@@ -97,8 +184,9 @@ class Tests(unittest.TestCase):
             def forbidden(*args): self.fail('unexpected action')
             with patch.object(scope['sys'],'argv',argv),patch.dict(scope,{'apply':forbidden,'state_setup':forbidden,
                     'rollback':forbidden,'print_platform':forbidden,'doctor_platform':lambda:dict(systemd=True,nginx=False,real_ip_seen=False,limit_req_seen=False)}),patch.object(time,'sleep'),patch('sys.stdout',new_callable=io.StringIO) as out:
-                self.assertEqual(scope['main'](),0)
+                self.assertEqual(scope['main'](),4)
                 data=json.loads(out.getvalue())
+                self.assertTrue(data['partial'])
                 self.assertEqual(data['sites'][0]['error'],'unrecognized_or_empty')
                 self.assertNotIn('private.test',out.getvalue())
                 self.assertEqual(len(list(path.parent.iterdir())),1)
@@ -615,11 +703,11 @@ class Tests(unittest.TestCase):
         b='/var/www/u/data/logs/example.test-backend.access.log'
         c='/var/log/fastpanel2-sites/u/example.test-frontend.access.log'
         def st(p): return SimpleNamespace(st_mode=0o100644,st_mtime=NOW+(10 if p==b else 0),st_dev=1,st_ino=2 if p==b else 1)
-        with patch.object(scope['glob'],'glob',return_value=[b,a,c]), patch.object(scope['os'],'stat',side_effect=st):
+        with patch.object(scope['glob'],'glob',return_value=[b,a,c]), patch.object(scope['os'],'stat',side_effect=st),patch.object(scope['os'],'lstat',side_effect=st):
             found=scope['discover_logs']('example.test',NOW)
             self.assertEqual(len(found),1)
             self.assertEqual(found[0][1],'example.test')
-            self.assertTrue(found[0][2].endswith('-frontend.access.log'))
+            self.assertEqual(found[0][2],c)
     def test_fastpanel_no_overwrite_plan(self):
         p='/etc/nginx/fastpanel2-sites/u/example.test.conf'
         dump='# configuration file '+p+':\nserver { listen 192.0.2.1:443 ssl; server_name example.test www.example.test; include '+p[:-5]+'.includes; location / { proxy_pass http://127.0.0.1:81; } }\nserver { listen 192.0.2.1:80; server_name example.test www.example.test; return 301 https://$host$request_uri; }\n'
